@@ -1,10 +1,14 @@
 <?xml version="1.0"?>
 <labwc_config>
   <core>
-    <decoration>server</decoration>
+    <decoration>client</decoration>
     <gap>0</gap>
     <adaptiveSync>no</adaptiveSync>
   </core>
+
+  <placement>
+    <policy>center</policy>
+  </placement>
 
   <theme>
     <name>Adwaita-dark</name>
@@ -58,11 +62,7 @@
     <windowRule identifier="google-chrome" serverDecoration="no">
       <action name="Maximize"/>
     </windowRule>
-    <windowRule identifier="com.sleepytube.Settings" serverDecoration="yes">
-      <action name="Center"/>
-    </windowRule>
-    <windowRule identifier="com.sleepytube.Installer" serverDecoration="yes">
-      <action name="Center"/>
-    </windowRule>
+    <windowRule identifier="com.sleepytube.Settings" serverDecoration="no"/>
+    <windowRule identifier="com.sleepytube.Installer" serverDecoration="no"/>
   </windowRules>
 </labwc_config>

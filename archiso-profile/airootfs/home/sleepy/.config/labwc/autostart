@@ -4,6 +4,9 @@
 # Pure black background (OLED/bedroom friendly)
 swaybg -c '#000000' >/dev/null 2>&1 &
 
+# Prefer dark color scheme for GTK, Chromium, and YouTube
+gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' >/dev/null 2>&1 || true
+
 # Scale 1st Gen Surface Go 10" 1800x1200 panel (eDP-1) to 1.5x for touch comfort.
 # Leaves QEMU Virtual-1 or external monitors at 1.0x.
 (

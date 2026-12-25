@@ -2,7 +2,7 @@
 # shellcheck disable=SC2034
 
 iso_name="sleepytube-os"
-iso_label="SLEEPYTUBE_$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y%m)"
+iso_label="SLEEPYTUBE_$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%y%m)"
 iso_publisher="SleepyTube OS"
 iso_application="SleepyTube OS for Surface Go (1st Gen)"
 iso_version="$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y.%m.%d)"
@@ -15,7 +15,9 @@ airootfs_image_type="squashfs"
 airootfs_image_tool_options=('-comp' 'zstd' '-Xcompression-level' '15' '-b' '1M')
 bootstrap_tarball_compression=('zstd' '-c' '-T0' '--auto-threads=logical' '--long' '-19')
 file_permissions=(
+  ["/etc/sudoers.d"]="0:0:0750"
   ["/etc/sudoers.d/sleepytube"]="0:0:0440"
+  ["/etc/polkit-1/rules.d"]="0:0:0750"
   ["/etc/polkit-1/rules.d/50-sleepytube-nm.rules"]="0:0:0644"
   ["/home/sleepy"]="1000:1000:0755"
   ["/home/sleepy/.config"]="1000:1000:0755"
