@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """SleepyTube OS touch-friendly Settings app (Wi-Fi, Audio/Display, System)."""
 
+import json
 import subprocess
 import threading
 from pathlib import Path
@@ -12,6 +13,9 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 IS_LIVE = Path("/run/archiso").exists()
+VERSION_FILE = Path("/etc/sleepytube-version")
+UPDATE_CONF_FILE = Path("/etc/sleepytube-update.conf")
+UPDATE_STATUS_FILE = Path("/var/lib/sleepytube/update-status.json")
 
 
 def show_osk():
@@ -56,6 +60,18 @@ class SettingsApp(Adw.Application):
         self.bt_listbox = None
         self.bt_status_label = None
         self._updating_sliders = False
+        self.upd_version_label = None
+        self.upd_status_label = None
+        self.upd_channel_dropdown = None
+        self.upd_check_btn = None
+        self.upd_apply_btn = None
+        self.upd_progress_bar = None
+        self.upd_log_scroll = None
+        self.upd_log_buffer = None
+        self.upd_log_view = None
+        self.reboot_btn = None
+        self._updating_channel_ui = False
+        self._update_busy = False
 
     def _install_css(self):
         css = b"""
@@ -80,9 +96,12 @@ class SettingsApp(Adw.Application):
     def do_command_line(self, command_line):
         args = command_line.get_arguments()
         open_wifi = "--wifi" in args
+        open_system = "--system" in args
         self.activate()
         if open_wifi and self.stack is not None:
             self.stack.set_visible_child_name("wifi")
+        elif open_system and self.stack is not None:
+            self.stack.set_visible_child_name("system")
         return 0
 
     def do_activate(self):
@@ -604,11 +623,81 @@ class SettingsApp(Adw.Application):
 
     # -------------------- System Tab --------------------
     def _build_system_page(self):
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         box.set_margin_start(22)
         box.set_margin_end(22)
-        box.set_margin_top(22)
-        box.set_margin_bottom(22)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+
+        # Software Updates card
+        upd_group = Adw.PreferencesGroup(title="Software Updates")
+
+        cur_ver = "unknown"
+        if VERSION_FILE.exists():
+            cur_ver = VERSION_FILE.read_text(errors="replace").strip() or "unknown"
+
+        ver_row = Adw.ActionRow(title=f"SleepyTube OS  {cur_ver}")
+        ver_row.set_subtitle("Checking update status...")
+        self.upd_version_label = ver_row
+        upd_group.add(ver_row)
+
+        chan_row = Adw.ActionRow(title="Update Channel")
+        chan_dd = Gtk.DropDown.new_from_strings(["Alpha / Prereleases", "Stable only"])
+        chan_dd.set_valign(Gtk.Align.CENTER)
+        chan_dd.set_sensitive(not IS_LIVE)
+        chan_dd.connect("notify::selected", self._on_channel_changed)
+        self.upd_channel_dropdown = chan_dd
+        chan_row.add_suffix(chan_dd)
+        upd_group.add(chan_row)
+
+        box.append(upd_group)
+
+        upd_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        check_btn = Gtk.Button(label="Check Now")
+        check_btn.add_css_class("big-action")
+        check_btn.set_hexpand(True)
+        check_btn.set_sensitive(not IS_LIVE)
+        check_btn.connect("clicked", lambda _b: self._run_update_check())
+        self.upd_check_btn = check_btn
+        upd_btns.append(check_btn)
+
+        apply_btn = Gtk.Button(label="Update Now")
+        apply_btn.add_css_class("suggested-action")
+        apply_btn.add_css_class("big-action")
+        apply_btn.set_hexpand(True)
+        apply_btn.set_sensitive(not IS_LIVE)
+        apply_btn.connect("clicked", self._on_apply_updates_clicked)
+        self.upd_apply_btn = apply_btn
+        upd_btns.append(apply_btn)
+        box.append(upd_btns)
+
+        self.upd_status_label = Gtk.Label(label="")
+        self.upd_status_label.set_xalign(0)
+        self.upd_status_label.set_wrap(True)
+        self.upd_status_label.set_visible(False)
+        box.append(self.upd_status_label)
+
+        prog = Gtk.ProgressBar()
+        prog.set_show_text(True)
+        prog.set_visible(False)
+        self.upd_progress_bar = prog
+        box.append(prog)
+
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_min_content_height(130)
+        log_scroll.set_visible(False)
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.upd_log_view = tv
+        self.upd_log_buffer = tv.get_buffer()
+        log_scroll.set_child(tv)
+        self.upd_log_scroll = log_scroll
+        box.append(log_scroll)
 
         restart_yt = Gtk.Button(label="Restart YouTube")
         restart_yt.add_css_class("big-action")
@@ -641,24 +730,217 @@ class SettingsApp(Adw.Application):
         spacer.set_vexpand(True)
         box.append(spacer)
 
+        power_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         reboot_btn = Gtk.Button(label="Reboot")
         reboot_btn.add_css_class("big-action")
+        reboot_btn.set_hexpand(True)
         reboot_btn.connect(
             "clicked",
             lambda _b: self._confirm_power("Reboot SleepyTube OS?", ["sudo", "systemctl", "reboot"]),
         )
-        box.append(reboot_btn)
+        self.reboot_btn = reboot_btn
+        power_row.append(reboot_btn)
 
         poweroff_btn = Gtk.Button(label="Power Off")
         poweroff_btn.add_css_class("destructive-action")
         poweroff_btn.add_css_class("big-action")
+        poweroff_btn.set_hexpand(True)
         poweroff_btn.connect(
             "clicked",
             lambda _b: self._confirm_power("Power off the Surface Go?", ["sudo", "systemctl", "poweroff"]),
         )
-        box.append(poweroff_btn)
+        power_row.append(poweroff_btn)
+        box.append(power_row)
 
-        return box
+        scroller.set_child(box)
+        self._load_update_status_ui()
+        return scroller
+
+    def _read_update_channel(self) -> str:
+        if UPDATE_CONF_FILE.exists():
+            for line in UPDATE_CONF_FILE.read_text(errors="replace").splitlines():
+                if line.strip().startswith("CHANNEL="):
+                    val = line.split("=", 1)[1].strip().lower()
+                    if val in ("alpha", "stable"):
+                        return val
+        return "alpha"
+
+    def _load_update_status_ui(self):
+        if self.upd_version_label is None:
+            return
+        cur_ver = (
+            VERSION_FILE.read_text(errors="replace").strip()
+            if VERSION_FILE.exists()
+            else "unknown"
+        )
+        self.upd_version_label.set_title(f"SleepyTube OS  {cur_ver}")
+
+        self._updating_channel_ui = True
+        if self.upd_channel_dropdown is not None:
+            self.upd_channel_dropdown.set_selected(0 if self._read_update_channel() == "alpha" else 1)
+        self._updating_channel_ui = False
+
+        if IS_LIVE:
+            self.upd_version_label.set_subtitle("Install to eMMC to enable automatic update checks.")
+            return
+
+        if not UPDATE_STATUS_FILE.exists():
+            self.upd_version_label.set_subtitle("Checks automatically every 12h. Tap Check Now to check immediately.")
+            return
+
+        try:
+            st = json.loads(UPDATE_STATUS_FILE.read_text())
+        except (OSError, json.JSONDecodeError):
+            self.upd_version_label.set_subtitle("Tap Check Now to check for updates.")
+            return
+
+        if st.get("reboot_recommended"):
+            self.upd_version_label.set_subtitle("Update installed — tap Reboot to finish.")
+            if self.reboot_btn is not None:
+                self.reboot_btn.add_css_class("suggested-action")
+            return
+
+        parts = []
+        if st.get("os_update_available"):
+            parts.append(f"SleepyTube OS {st.get('latest_version')} available")
+        pkg_cnt = int(st.get("pkg_updates_count") or 0)
+        if pkg_cnt > 0:
+            parts.append(f"{pkg_cnt} system package update(s)")
+        if parts:
+            self.upd_version_label.set_subtitle(" • ".join(parts))
+        elif st.get("error"):
+            self.upd_version_label.set_subtitle(f"Last check issue: {st['error'][:90]}")
+        else:
+            self.upd_version_label.set_subtitle("Up to date — checks automatically every 12h.")
+
+    def _on_channel_changed(self, dropdown, _pspec):
+        if self._updating_channel_ui or self._update_busy or IS_LIVE:
+            return
+        channel = "alpha" if dropdown.get_selected() == 0 else "stable"
+        self.upd_status_label.set_text(f"Switching to {channel} channel & checking...")
+        self.upd_status_label.set_visible(True)
+        self._set_update_busy(True)
+
+        def _worker():
+            subprocess.run(
+                ["sudo", "/usr/local/sbin/sleepytube-updater", "set-channel", channel],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=False,
+            )
+            GLib.idle_add(self._on_update_check_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _set_update_busy(self, busy: bool):
+        self._update_busy = busy
+        for w in (self.upd_check_btn, self.upd_apply_btn, self.upd_channel_dropdown):
+            if w is not None:
+                w.set_sensitive((not busy) and (not IS_LIVE))
+
+    def _run_update_check(self):
+        if self._update_busy or IS_LIVE:
+            return
+        self._set_update_busy(True)
+        self.upd_status_label.set_text("Checking GitHub releases & Arch packages...")
+        self.upd_status_label.set_visible(True)
+
+        def _worker():
+            subprocess.run(
+                ["sudo", "/usr/local/sbin/sleepytube-updater", "check"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=False,
+            )
+            GLib.idle_add(self._on_update_check_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_done(self):
+        self._set_update_busy(False)
+        self.upd_status_label.set_visible(False)
+        self._load_update_status_ui()
+        return False
+
+    def _on_apply_updates_clicked(self, _btn):
+        if self._update_busy or IS_LIVE:
+            return
+        dlg = Adw.MessageDialog(
+            transient_for=self.win,
+            heading="Install updates now?",
+            body="Updates Arch system packages, Chromium, and SleepyTube OS (including KeyboardPOP). Your Wi-Fi and YouTube login stay intact.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("update", "Update Now")
+        dlg.set_response_appearance("update", Adw.ResponseAppearance.SUGGESTED)
+
+        def _on_resp(_d, resp):
+            if resp == "update":
+                self._start_update_apply()
+
+        dlg.connect("response", _on_resp)
+        dlg.present()
+
+    def _start_update_apply(self):
+        self._set_update_busy(True)
+        self.upd_status_label.set_text("Starting update...")
+        self.upd_status_label.set_visible(True)
+        self.upd_progress_bar.set_fraction(0.02)
+        self.upd_progress_bar.set_text("0%")
+        self.upd_progress_bar.set_visible(True)
+        self.upd_log_buffer.set_text("")
+        self.upd_log_scroll.set_visible(True)
+
+        def _worker():
+            try:
+                proc = subprocess.Popen(
+                    ["sudo", "/usr/local/sbin/sleepytube-updater", "apply"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                for line in proc.stdout:
+                    GLib.idle_add(self._append_update_log, line.rstrip("\n"))
+                rc = proc.wait()
+            except OSError as exc:
+                GLib.idle_add(self._append_update_log, f"ERROR: {exc}")
+                rc = 1
+            GLib.idle_add(self._finish_update_apply, rc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _append_update_log(self, line: str):
+        if line.startswith("PROGRESS:"):
+            parts = line.split(":", 2)
+            if len(parts) == 3:
+                try:
+                    pct = max(0, min(100, int(parts[1])))
+                    self.upd_progress_bar.set_fraction(pct / 100.0)
+                    self.upd_progress_bar.set_text(f"{pct}%")
+                except ValueError:
+                    pass
+                self.upd_status_label.set_text(parts[2].strip())
+        end = self.upd_log_buffer.get_end_iter()
+        self.upd_log_buffer.insert(end, line + "\n")
+        mark = self.upd_log_buffer.create_mark(None, self.upd_log_buffer.get_end_iter(), False)
+        self.upd_log_view.scroll_mark_onscreen(mark)
+        return False
+
+    def _finish_update_apply(self, rc: int):
+        self._set_update_busy(False)
+        self._load_update_status_ui()
+        if rc == 0:
+            self.upd_progress_bar.set_fraction(1.0)
+            self.upd_progress_bar.set_text("100%")
+            self.upd_status_label.set_text("Update complete! Tap Reboot to finish.")
+            if self.reboot_btn is not None:
+                self.reboot_btn.add_css_class("suggested-action")
+        else:
+            self.upd_status_label.set_text(f"Update failed (exit code {rc}). Check log below.")
+        return False
 
     def _confirm_power(self, heading, cmd):
         dlg = Adw.MessageDialog(transient_for=self.win, heading=heading)

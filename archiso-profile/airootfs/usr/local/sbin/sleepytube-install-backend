@@ -148,6 +148,10 @@ EOF
 progress 82 "Generating locales, user accounts, and initramfs..."
 arch-chroot /mnt systemd-sysusers || true
 arch-chroot /mnt locale-gen
+progress 86 "Initializing Arch package keyring for OS updates..."
+mkdir -p /mnt/var/lib/sleepytube
+arch-chroot /mnt pacman-key --init
+arch-chroot /mnt pacman-key --populate archlinux
 arch-chroot /mnt mkinitcpio -p linux-lts
 
 progress 92 "Installing systemd-boot UEFI bootloader..."

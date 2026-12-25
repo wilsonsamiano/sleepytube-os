@@ -11,7 +11,8 @@ A lightweight, custom Arch-based Linux bedroom appliance built specifically for 
   - 4GB compressed zram (`zstd`, `vm.swappiness=100`), `noatime,commit=60` ext4 mount options, and 50MB journald cap.
   - Automatic `1.5×` scaling on `eDP-1` and **KeyboardPOP** (`Omarchy-KeyboardPOP`) built for baseline `x86-64` — with key popups, swipe typing, smart suggestions, auto-popup on tapped text fields, and a top-bar `⌨` toggle.
   - Short Power press = Screen Off; Long Power hold = Power Off; Lid close = ignored.
-- **Live USB + One-Click eMMC Installer**: Test everything live from USB, sign into Wi-Fi and YouTube Premium, then tap **`⬇ Install to Surface Go`** to wipe the 64GB eMMC and optionally keep your Wi-Fi and YouTube login.
+- **Live USB + One-Click eMMC Installer:** Test live first, connect to Wi-Fi, sign into YouTube Premium, then tap **`⬇ Install to Surface Go`** to wipe the 64GB eMMC and optionally keep your Wi-Fi and YouTube login.
+- **Automatic Update Checks & One-Tap Updater:** Once installed to eMMC, a background timer checks every 12 hours for new SleepyTube OS releases (including **KeyboardPOP**) and baseline Arch `x86-64` package updates without interrupting playback. When updates are ready, an **`⬆ Update`** pill appears in the top bar — tap it (or **Settings → System → Update Now**) to install safely, clean the package cache, and reboot when ready. Supports **Alpha / Prereleases** (default) or **Stable only**.
 
 ---
 

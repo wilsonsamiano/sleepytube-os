@@ -33,6 +33,7 @@ chmod 755 \
     "$PROFILE_DIR/airootfs/usr/local/bin/sleepytube-installer" \
     "$PROFILE_DIR/airootfs/usr/local/bin/keyboardpop" \
     "$PROFILE_DIR/airootfs/usr/local/sbin/sleepytube-install-backend" \
+    "$PROFILE_DIR/airootfs/usr/local/sbin/sleepytube-updater" \
     "$PROFILE_DIR/airootfs/home/sleepy/.config/labwc/autostart"
 
 echo "==> Cleaning previous work directory..."

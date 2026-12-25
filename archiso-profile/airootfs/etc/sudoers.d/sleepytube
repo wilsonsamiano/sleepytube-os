@@ -1,1 +1,1 @@
-sleepy ALL=(root) NOPASSWD: /usr/local/sbin/sleepytube-install-backend, /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot
+sleepy ALL=(root) NOPASSWD: /usr/local/sbin/sleepytube-install-backend, /usr/local/sbin/sleepytube-updater, /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot

@@ -3,6 +3,7 @@
 
 import ctypes
 import datetime
+import json
 import os
 import subprocess
 import threading
@@ -24,6 +25,7 @@ gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Adw, Gdk, GLib, Gtk, Gtk4LayerShell  # noqa: E402
 
 IS_LIVE = Path("/run/archiso").exists()
+UPDATE_STATUS_FILE = Path("/var/lib/sleepytube/update-status.json")
 
 
 def run_async(cmd):
@@ -92,7 +94,19 @@ def read_status():
                     pass
 
     clock_text = datetime.datetime.now().strftime("%H:%M")
-    return wifi_ok, wifi_text, bat_text, clock_text
+
+    update_state = ""
+    if not IS_LIVE and UPDATE_STATUS_FILE.exists():
+        try:
+            u = json.loads(UPDATE_STATUS_FILE.read_text())
+            if u.get("reboot_recommended"):
+                update_state = "reboot"
+            elif u.get("any_update"):
+                update_state = "update"
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return wifi_ok, wifi_text, bat_text, clock_text, update_state
 
 
 class SleepyBarApp(Adw.Application):
@@ -101,6 +115,7 @@ class SleepyBarApp(Adw.Application):
         self.wifi_label = None
         self.bat_label = None
         self.clock_label = None
+        self.update_btn = None
 
     def _install_css(self):
         css = b"""
@@ -143,6 +158,21 @@ class SleepyBarApp(Adw.Application):
         }
         button.install-btn:hover {
             background-color: rgba(16, 185, 129, 0.4);
+        }
+        button.update-btn {
+            background-color: rgba(245, 158, 11, 0.28);
+            color: #fef3c7;
+            border: 1px solid rgba(251, 191, 36, 0.45);
+            padding: 0 12px;
+        }
+        button.update-btn:hover {
+            background-color: rgba(245, 158, 11, 0.42);
+        }
+        button.reboot-btn {
+            background-color: rgba(59, 130, 246, 0.30);
+            color: #dbeafe;
+            border: 1px solid rgba(96, 165, 250, 0.50);
+            padding: 0 12px;
         }
         label.status-pill {
             color: #a1a1aa;
@@ -261,6 +291,18 @@ class SleepyBarApp(Adw.Application):
             install_btn.connect("clicked", lambda _b: run_async(["/usr/local/bin/sleepytube-installer"]))
             root.append(install_btn)
 
+        # Update / Reboot badge (shown only on installed OS when ready)
+        update_btn = Gtk.Button(label="⬆ Update")
+        update_btn.add_css_class("bar-btn")
+        update_btn.add_css_class("update-btn")
+        update_btn.set_visible(False)
+        update_btn.connect(
+            "clicked",
+            lambda _b: run_async(["/usr/local/bin/sleepytube-settings", "--system"]),
+        )
+        self.update_btn = update_btn
+        root.append(update_btn)
+
         # Right status pills
         self.wifi_label = Gtk.Label(label="...")
         self.wifi_label.add_css_class("status-pill")
@@ -300,7 +342,20 @@ class SleepyBarApp(Adw.Application):
         threading.Thread(target=_worker, daemon=True).start()
         return True
 
-    def _apply_status(self, wifi_ok, wifi_text, bat_text, clock_text):
+    def _apply_status(self, wifi_ok, wifi_text, bat_text, clock_text, update_state):
+        if self.update_btn is not None:
+            if update_state == "reboot":
+                self.update_btn.set_label("↻ Reboot")
+                self.update_btn.remove_css_class("update-btn")
+                self.update_btn.add_css_class("reboot-btn")
+                self.update_btn.set_visible(True)
+            elif update_state == "update":
+                self.update_btn.set_label("⬆ Update")
+                self.update_btn.remove_css_class("reboot-btn")
+                self.update_btn.add_css_class("update-btn")
+                self.update_btn.set_visible(True)
+            else:
+                self.update_btn.set_visible(False)
         if self.wifi_label is not None:
             if wifi_ok:
                 self.wifi_label.set_text(f"📶 {wifi_text}")

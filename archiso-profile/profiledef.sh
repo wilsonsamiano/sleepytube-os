@@ -32,4 +32,5 @@ file_permissions=(
   ["/usr/local/bin/sleepytube-installer"]="0:0:0755"
   ["/usr/local/bin/keyboardpop"]="0:0:0755"
   ["/usr/local/sbin/sleepytube-install-backend"]="0:0:0755"
+  ["/usr/local/sbin/sleepytube-updater"]="0:0:0755"
 )
