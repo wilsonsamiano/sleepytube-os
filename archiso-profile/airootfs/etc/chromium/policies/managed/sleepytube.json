@@ -10,5 +10,6 @@
   "SpellCheckServiceEnabled": false,
   "SyncDisabled": false,
   "BrowserSignin": 1,
+  "BrowserThemeColor": "#0a0a0c",
   "HardwareAccelerationModeEnabled": true
 }

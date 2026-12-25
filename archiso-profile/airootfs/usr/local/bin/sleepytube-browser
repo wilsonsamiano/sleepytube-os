@@ -23,6 +23,7 @@ while [[ ! -f "$EXIT_FLAG" ]]; do
         --app="$YOUTUBE_URL" \
         --user-data-dir="$PROFILE_DIR" \
         --ozone-platform=wayland \
+        --force-dark-mode \
         --enable-wayland-ime \
         --wayland-text-input-version=3 \
         --enable-features=VaapiVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxGL \

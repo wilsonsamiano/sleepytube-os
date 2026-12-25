@@ -56,10 +56,13 @@
   </keyboard>
 
   <windowRules>
-    <windowRule identifier="chromium" serverDecoration="no">
+    <windowRule identifier="chrome-*" serverDecoration="no">
       <action name="Maximize"/>
     </windowRule>
-    <windowRule identifier="google-chrome" serverDecoration="no">
+    <windowRule identifier="chromium*" serverDecoration="no">
+      <action name="Maximize"/>
+    </windowRule>
+    <windowRule identifier="google-chrome*" serverDecoration="no">
       <action name="Maximize"/>
     </windowRule>
     <windowRule identifier="com.sleepytube.Settings" serverDecoration="no"/>

@@ -1,0 +1,25 @@
+# SleepyTube OS bedroom-dark window decorations for labwc
+border.width: 1
+padding.height: 4
+window.active.title.bg: flat solid
+window.active.title.bg.color: #141418
+window.active.label.text.color: #e4e4e7
+window.active.border.color: #27272a
+window.active.button.unpressed.image.color: #a1a1aa
+window.active.button.close.unpressed.image.color: #f87171
+
+window.inactive.title.bg: flat solid
+window.inactive.title.bg.color: #0e0e11
+window.inactive.label.text.color: #71717a
+window.inactive.border.color: #1c1c21
+window.inactive.button.unpressed.image.color: #52525b
+
+menu.items.bg.color: #141418
+menu.items.text.color: #e4e4e7
+menu.items.active.bg.color: #312e81
+menu.items.active.text.color: #eef2ff
+menu.border.color: #27272a
+
+osd.bg.color: #141418
+osd.label.text.color: #e4e4e7
+osd.border.color: #27272a

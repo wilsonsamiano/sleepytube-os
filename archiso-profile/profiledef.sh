@@ -30,6 +30,7 @@ file_permissions=(
   ["/home/sleepy/.config/labwc"]="1000:1000:0755"
   ["/home/sleepy/.config/labwc/rc.xml"]="1000:1000:0644"
   ["/home/sleepy/.config/labwc/autostart"]="1000:1000:0755"
+  ["/home/sleepy/.config/labwc/themerc-override"]="1000:1000:0644"
   ["/home/sleepy/.config/foot"]="1000:1000:0755"
   ["/home/sleepy/.config/foot/foot.ini"]="1000:1000:0644"
   ["/usr/local/bin/sleepytube-session"]="0:0:0755"

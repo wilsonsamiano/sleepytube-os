@@ -290,7 +290,7 @@ class WlrToplevelTracker:
         for w in self.list_windows():
             aid = (w["app_id"] or "").lower()
             title = (w["title"] or "").lower()
-            if aid in ("chromium", "google-chrome") or "chromium" in aid:
+            if aid.startswith("chrome-") or "chromium" in aid or "chrome" in aid:
                 if "youtube" in title:
                     return w["id"]
                 if fallback is None:
@@ -309,7 +309,7 @@ def format_window_label(app_id: str, title: str) -> str:
     if len(short) > 18:
         short = short[:17] + "…"
 
-    if aid in ("chromium", "google-chrome") or "chromium" in aid:
+    if aid.startswith("chrome-") or "chromium" in aid or "chrome" in aid:
         if "youtube" in (title or "").lower():
             return "📺 YouTube"
         return f"🌐 {short}"
@@ -319,7 +319,7 @@ def format_window_label(app_id: str, title: str) -> str:
         return "⚙ Settings"
     if aid == "com.sleepytube.installer":
         return "⬇ Installer"
-    return f"❐ {short}"
+    return f"• {short}"
 
 
 def run_async(cmd):
