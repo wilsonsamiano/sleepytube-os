@@ -31,7 +31,7 @@ gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' >/dev/null 
 ) >/dev/null 2>&1 &
 
 # Start KeyboardPOP hidden so it auto-pops on tapped text fields
-/usr/local/bin/keyboardpop hide >/dev/null 2>&1 &
+/usr/local/bin/keyboardpop hide >"${XDG_RUNTIME_DIR:-/tmp}/keyboardpop.log" 2>&1 &
 
 # Top touch control bar
 /usr/local/bin/sleepytube-bar >/dev/null 2>&1 &

@@ -18,6 +18,20 @@ if grep -qi 'cachyos' "$PROFILE_DIR/pacman.conf"; then
     exit 1
 fi
 
+# Safety guard: ensure no ELF binaries in airootfs require x86-64-v2/v3/v4 ISA level.
+for bin_dir in "$PROFILE_DIR/airootfs/usr/local/bin" "$PROFILE_DIR/airootfs/usr/local/sbin"; do
+    [[ -d "$bin_dir" ]] || continue
+    while IFS= read -r -d '' f; do
+        if file -b "$f" | grep -q '^ELF '; then
+            if readelf -n "$f" 2>/dev/null | grep -qE 'x86-64-v[234]'; then
+                echo "ERROR: $f requires x86-64-v2/v3/v4 ISA level (incompatible with Pentium Gold 4415Y)!" >&2
+                readelf -n "$f" >&2
+                exit 1
+            fi
+        fi
+    done < <(find "$bin_dir" -type f -print0)
+done
+
 if ! command -v mkarchiso >/dev/null 2>&1; then
     echo "==> Installing archiso..."
     pacman -S --needed --noconfirm archiso

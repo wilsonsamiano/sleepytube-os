@@ -222,11 +222,13 @@ class SettingsApp(Adw.Application):
         pw.set_show_peek_icon(True)
         pw.set_hexpand(True)
         pw.set_property("placeholder-text", "Wi-Fi Password")
+        pw.connect("activate", self._on_wifi_connect_clicked)
         self.password_entry = pw
         entry_row.append(pw)
 
         osk_btn = Gtk.Button(label="⌨ Keyboard")
         osk_btn.add_css_class("big-action")
+        osk_btn.set_focusable(False)
         osk_btn.connect("clicked", lambda _b: (pw.grab_focus(), show_osk()))
         entry_row.append(osk_btn)
 
