@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""sleepytube-agents — Multi-agent installer & remote control daemon manager.
+
+Supports phone-steerable remote agents (Google Antigravity `agy`, Anthropic
+Claude Code `claude`, xAI Grok `grok`), additional CLI agents (`codex`,
+`gemini`, `opencode`), plus Tailscale and SSH remote access.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path(os.environ.get("HOME") or "/home/sleepy")
+UNIT_DIR = HOME / ".config/systemd/user"
+AGENT_PATH = (
+    f"{HOME}/.local/bin:{HOME}/.antigravity/bin:{HOME}/.grok/bin:"
+    f"{HOME}/.opencode/bin:{HOME}/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
+)
+
+AGENTS = {
+    "agy": {
+        "name": "Google Antigravity",
+        "bin": "agy",
+        "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "login": "agy",
+        "remote_supported": True,
+        "remote_exec": "/bin/bash -lc 'if agy remote-control --help >/dev/null 2>&1; then exec agy remote-control start; else exec tmux new-session -A -s sleepytube-agy agy --remote-control; fi'",
+    },
+    "claude": {
+        "name": "Claude Code",
+        "bin": "claude",
+        "install": "curl -fsSL https://claude.ai/install.sh | bash",
+        "login": "claude",
+        "remote_supported": True,
+        "remote_exec": "/bin/bash -lc 'exec tmux new-session -A -s sleepytube-claude \"claude remote-control\"'",
+    },
+    "grok": {
+        "name": "Grok Build CLI",
+        "bin": "grok",
+        "install": "curl -fsSL https://x.ai/cli/install.sh | bash",
+        "login": "grok login",
+        "remote_supported": True,
+        "remote_exec": "/bin/bash -lc 'exec tmux new-session -A -s sleepytube-grok \"grok\"'",
+    },
+    "codex": {
+        "name": "OpenAI Codex CLI",
+        "bin": "codex",
+        "install": "npm install -g @openai/codex",
+        "login": "codex",
+        "remote_supported": False,
+        "remote_exec": "",
+    },
+    "gemini": {
+        "name": "Gemini CLI",
+        "bin": "gemini",
+        "install": "npm install -g @google/gemini-cli",
+        "login": "gemini",
+        "remote_supported": False,
+        "remote_exec": "",
+    },
+    "opencode": {
+        "name": "OpenCode",
+        "bin": "opencode",
+        "install": "curl -fsSL https://opencode.ai/install | bash",
+        "login": "opencode",
+        "remote_supported": False,
+        "remote_exec": "",
+    },
+}
+
+
+def agent_env() -> dict:
+    env = os.environ.copy()
+    env["HOME"] = str(HOME)
+    env["PATH"] = f"{AGENT_PATH}:{env.get('PATH', '')}"
+    env["NPM_CONFIG_PREFIX"] = str(HOME / ".npm-global")
+    uid = os.getuid()
+    runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    env["XDG_RUNTIME_DIR"] = runtime
+    if not env.get("DBUS_SESSION_BUS_ADDRESS") and (Path(runtime) / "bus").exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime}/bus"
+    return env
+
+
+def find_bin(binary: str) -> str:
+    return shutil.which(binary, path=AGENT_PATH) or ""
+
+
+def unit_name(agent_id: str) -> str:
+    return f"sleepytube-agent-{agent_id}.service"
+
+
+def unit_is_active(agent_id: str) -> bool:
+    res = subprocess.run(
+        ["systemctl", "--user", "is-active", unit_name(agent_id)],
+        env=agent_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip() == "active"
+
+
+def unit_is_enabled(agent_id: str) -> bool:
+    res = subprocess.run(
+        ["systemctl", "--user", "is-enabled", unit_name(agent_id)],
+        env=agent_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip() == "enabled"
+
+
+def write_user_unit(agent_id: str) -> Path:
+    spec = AGENTS[agent_id]
+    UNIT_DIR.mkdir(parents=True, exist_ok=True)
+    path = UNIT_DIR / unit_name(agent_id)
+    content = f"""[Unit]
+Description=SleepyTube OS Remote Agent ({spec['name']})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={HOME}
+Environment="HOME={HOME}"
+Environment="PATH={AGENT_PATH}"
+Environment="NPM_CONFIG_PREFIX={HOME}/.npm-global"
+Environment="XDG_RUNTIME_DIR=/run/user/1000"
+Environment="WAYLAND_DISPLAY=wayland-0"
+Environment="DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+ExecStart={spec['remote_exec']}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"""
+    path.write_text(content)
+    return path
+
+
+def tailscale_status() -> dict:
+    ip = ""
+    connected = False
+    try:
+        res = subprocess.run(
+            ["tailscale", "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            ip = res.stdout.strip().splitlines()[0]
+            connected = True
+    except (subprocess.SubprocessError, FileNotFoundError):
+        pass
+    return {"connected": connected, "ip": ip}
+
+
+def ssh_status() -> dict:
+    active = (
+        subprocess.run(
+            ["systemctl", "is-active", "sshd.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        == "active"
+    )
+    enabled = (
+        subprocess.run(
+            ["systemctl", "is-enabled", "sshd.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        == "enabled"
+    )
+    return {"active": active, "enabled": enabled}
+
+
+def cmd_status() -> int:
+    agents_out = {}
+    for aid, spec in AGENTS.items():
+        binary = find_bin(spec["bin"])
+        agents_out[aid] = {
+            "name": spec["name"],
+            "installed": bool(binary),
+            "binary": binary,
+            "remote_supported": spec["remote_supported"],
+            "remote_running": unit_is_active(aid) if spec["remote_supported"] else False,
+            "autostart_enabled": unit_is_enabled(aid) if spec["remote_supported"] else False,
+        }
+    payload = {
+        "agents": agents_out,
+        "tailscale": tailscale_status(),
+        "ssh": ssh_status(),
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_install(agent_id: str) -> int:
+    if agent_id not in AGENTS:
+        print(f"ERROR: Unknown agent '{agent_id}'", file=sys.stderr)
+        return 2
+    spec = AGENTS[agent_id]
+    (HOME / ".npm-global").mkdir(parents=True, exist_ok=True)
+    print(f"==> Installing {spec['name']}...", flush=True)
+    proc = subprocess.Popen(
+        ["/bin/bash", "-lc", spec["install"]],
+        env=agent_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line.rstrip("\n"), flush=True)
+    rc = proc.wait()
+    if rc == 0:
+        print(f"==> {spec['name']} installed!", flush=True)
+    return rc
+
+
+def cmd_login(agent_id: str) -> int:
+    if agent_id not in AGENTS:
+        print(f"ERROR: Unknown agent '{agent_id}'", file=sys.stderr)
+        return 2
+    spec = AGENTS[agent_id]
+    env = agent_env()
+    script = (
+        f"export PATH=\"{AGENT_PATH}:$PATH\"; "
+        f"export NPM_CONFIG_PREFIX=\"{HOME}/.npm-global\"; "
+        f"echo '=== {spec['name']} ==='; "
+        f"{spec['login']}; "
+        "echo ''; read -r -p 'Press Enter to close...' _"
+    )
+    subprocess.Popen(
+        ["foot", "-T", f"{spec['name']} Sign In", "/bin/bash", "-lc", script],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+def cmd_remote(agent_id: str, action: str) -> int:
+    if agent_id not in AGENTS or not AGENTS[agent_id]["remote_supported"]:
+        print(f"ERROR: Remote daemon not supported for '{agent_id}'", file=sys.stderr)
+        return 2
+    env = agent_env()
+    if action == "start":
+        write_user_unit(agent_id)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], env=env, check=False)
+        return subprocess.run(["systemctl", "--user", "start", unit_name(agent_id)], env=env, check=False).returncode
+    if action == "stop":
+        return subprocess.run(["systemctl", "--user", "stop", unit_name(agent_id)], env=env, check=False).returncode
+    if action in ("on", "off"):
+        write_user_unit(agent_id)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], env=env, check=False)
+        verb = "enable" if action == "on" else "disable"
+        return subprocess.run(["systemctl", "--user", verb, unit_name(agent_id)], env=env, check=False).returncode
+    return 2
+
+
+def cmd_tailscale(action: str) -> int:
+    if action == "up":
+        proc = subprocess.Popen(
+            ["sudo", "tailscale", "up", "--qr=false"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line.rstrip("\n"), flush=True)
+        return proc.wait()
+    if action == "down":
+        return subprocess.run(["sudo", "tailscale", "down"], check=False).returncode
+    return 2
+
+
+def cmd_ssh(action: str) -> int:
+    if action == "on":
+        return subprocess.run(["sudo", "systemctl", "enable", "--now", "sshd.service"], check=False).returncode
+    if action == "off":
+        return subprocess.run(["sudo", "systemctl", "disable", "--now", "sshd.service"], check=False).returncode
+    return 2
+
+
+USAGE = """sleepytube-agents — Manage AI agents & remote phone access
+
+Commands:
+  status
+  install <agy|claude|grok|codex|gemini|opencode>
+  login <agy|claude|grok|codex|gemini|opencode>
+  remote-start <agy|claude|grok>
+  remote-stop <agy|claude|grok>
+  autostart <agy|claude|grok> <on|off>
+  tailscale-up | tailscale-down
+  ssh <on|off>
+"""
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    sub = argv[1]
+    if sub == "status":
+        return cmd_status()
+    if sub == "install" and len(argv) >= 3:
+        return cmd_install(argv[2])
+    if sub == "login" and len(argv) >= 3:
+        return cmd_login(argv[2])
+    if sub == "remote-start" and len(argv) >= 3:
+        return cmd_remote(argv[2], "start")
+    if sub == "remote-stop" and len(argv) >= 3:
+        return cmd_remote(argv[2], "stop")
+    if sub == "autostart" and len(argv) >= 4:
+        return cmd_remote(argv[2], argv[3])
+    if sub == "tailscale-up":
+        return cmd_tailscale("up")
+    if sub == "tailscale-down":
+        return cmd_tailscale("down")
+    if sub == "ssh" and len(argv) >= 3:
+        return cmd_ssh(argv[2])
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

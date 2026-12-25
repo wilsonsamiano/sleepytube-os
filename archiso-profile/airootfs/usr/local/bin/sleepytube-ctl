@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""sleepytube-ctl — Universal full-OS control CLI for AI agents on SleepyTube OS.
+
+Automatically attaches to the live Wayland / PipeWire / D-Bus session of user
+`sleepy` (UID 1000) so headless remote agents (Antigravity, Claude, Grok, SSH)
+can control YouTube, Screen Off blackout, audio, brightness, screenshots,
+KeyboardPOP, typing, updates, and power cleanly.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+CDP_BASE = "http://127.0.0.1:9222"
+
+
+def live_env() -> dict:
+    env = os.environ.copy()
+    uid = os.getuid()
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    if not Path(runtime_dir).exists() and Path("/run/user/1000").exists():
+        runtime_dir = "/run/user/1000"
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+
+    if not env.get("WAYLAND_DISPLAY"):
+        socks = sorted(Path(runtime_dir).glob("wayland-*"))
+        real_socks = [s for s in socks if not s.name.endswith(".lock")]
+        env["WAYLAND_DISPLAY"] = real_socks[0].name if real_socks else "wayland-0"
+
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        bus = Path(runtime_dir) / "bus"
+        if bus.exists():
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+
+    home = env.get("HOME") or "/home/sleepy"
+    extra_path = (
+        f"{home}/.local/bin:{home}/.antigravity/bin:{home}/.grok/bin:"
+        f"{home}/.opencode/bin:{home}/.npm-global/bin"
+    )
+    env["PATH"] = f"{extra_path}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def run_out(cmd: list[str], timeout: int = 5) -> str:
+    try:
+        return subprocess.check_output(
+            cmd, env=live_env(), stderr=subprocess.DEVNULL, text=True, timeout=timeout
+        ).strip()
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        return ""
+
+
+def _read_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("WebSocket closed unexpectedly")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def cdp_call(ws_url: str, method: str, params: dict | None = None, timeout: int = 8) -> dict:
+    """Minimal pure-Python stdlib RFC 6455 WebSocket client for localhost CDP."""
+    parsed = urllib.parse.urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 9222
+    path = parsed.path or "/"
+    if parsed.query:
+        path += f"?{parsed.query}"
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+
+        header = bytearray()
+        while b"\r\n\r\n" not in header:
+            chunk = sock.recv(1024)
+            if not chunk:
+                raise ConnectionError("Failed during WebSocket handshake")
+            header.extend(chunk)
+        status_line = header.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        if "101" not in status_line:
+            raise ConnectionError(f"WebSocket handshake rejected: {status_line}")
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if expected_accept.encode("ascii") not in header:
+            raise ConnectionError("Invalid Sec-WebSocket-Accept from CDP")
+
+        payload = json.dumps({"id": 1, "method": method, "params": params or {}}).encode("utf-8")
+        mask = os.urandom(4)
+        frame = bytearray([0x81])  # FIN + text opcode
+        length = len(payload)
+        if length < 126:
+            frame.append(0x80 | length)
+        elif length < 65536:
+            frame.append(0x80 | 126)
+            frame.extend(struct.pack("!H", length))
+        else:
+            frame.append(0x80 | 127)
+            frame.extend(struct.pack("!Q", length))
+        frame.extend(mask)
+        frame.extend(bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        sock.sendall(frame)
+
+        # Read frames until matching id == 1
+        while True:
+            b1, b2 = _read_exact(sock, 2)
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            plen = b2 & 0x7F
+            if plen == 126:
+                plen = struct.unpack("!H", _read_exact(sock, 2))[0]
+            elif plen == 127:
+                plen = struct.unpack("!Q", _read_exact(sock, 8))[0]
+            rmask = _read_exact(sock, 4) if masked else b""
+            data = _read_exact(sock, plen)
+            if masked:
+                data = bytes(b ^ rmask[i % 4] for i, b in enumerate(data))
+            if opcode == 0x8:
+                raise ConnectionError("WebSocket closed by CDP")
+            if opcode == 0x9:
+                # Ping -> Pong
+                pong = bytearray([0x8A, 0x80 | len(data)])
+                pm = os.urandom(4)
+                pong.extend(pm)
+                pong.extend(bytes(b ^ pm[i % 4] for i, b in enumerate(data)))
+                sock.sendall(pong)
+                continue
+            if opcode == 0x1:
+                msg = json.loads(data.decode("utf-8", errors="replace"))
+                if msg.get("id") == 1:
+                    return msg
+    finally:
+        sock.close()
+
+
+def get_youtube_target() -> dict | None:
+    try:
+        with urllib.request.urlopen(f"{CDP_BASE}/json", timeout=3) as resp:
+            targets = json.loads(resp.read().decode("utf-8"))
+        pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+        for t in pages:
+            if "youtube.com" in (t.get("url") or ""):
+                return t
+        return pages[0] if pages else None
+    except (urllib.error.URLError, json.JSONDecodeError, OSError, TimeoutError):
+        return None
+
+
+def get_volume_info() -> dict:
+    out = run_out(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    muted = "[MUTED]" in out
+    pct = None
+    parts = out.split()
+    if len(parts) >= 2:
+        try:
+            pct = int(round(float(parts[1]) * 100))
+        except ValueError:
+            pass
+    return {"percent": pct, "muted": muted}
+
+
+def get_brightness_info() -> dict:
+    out = run_out(["brightnessctl", "-m", "info"])
+    if not out:
+        return {"available": False, "percent": None, "raw": None, "max": None}
+    parts = out.splitlines()[0].split(",")
+    if len(parts) >= 5:
+        try:
+            return {
+                "available": True,
+                "device": parts[0],
+                "raw": int(parts[2]),
+                "percent": int(parts[3].replace("%", "")),
+                "max": int(parts[4]),
+            }
+        except ValueError:
+            pass
+    return {"available": False, "percent": None, "raw": None, "max": None}
+
+
+def blackout_active() -> bool:
+    pid_file = Path(live_env()["XDG_RUNTIME_DIR"]) / "sleepytube-blackout.pid"
+    if not pid_file.exists():
+        return False
+    try:
+        pid = int(pid_file.read_text().strip())
+        os.kill(pid, 0)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def cmd_status() -> int:
+    ver = Path("/etc/sleepytube-version").read_text().strip() if Path("/etc/sleepytube-version").exists() else "unknown"
+    uptime = run_out(["uptime", "-p"])
+    disk = shutil.disk_usage("/")
+
+    # Memory / zram
+    meminfo = {}
+    if Path("/proc/meminfo").exists():
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                meminfo[k.strip()] = v.strip().split()[0]
+    mem_total_mb = int(meminfo.get("MemTotal", 0)) // 1024
+    mem_avail_mb = int(meminfo.get("MemAvailable", 0)) // 1024
+    swap_total_mb = int(meminfo.get("SwapTotal", 0)) // 1024
+    swap_free_mb = int(meminfo.get("SwapFree", 0)) // 1024
+
+    # Battery
+    battery = None
+    for bat in sorted(Path("/sys/class/power_supply").glob("BAT*")):
+        if (bat / "capacity").exists():
+            battery = {
+                "percent": int((bat / "capacity").read_text().strip()),
+                "status": (bat / "status").read_text().strip() if (bat / "status").exists() else "unknown",
+            }
+            break
+
+    # CPU temp
+    temp_c = None
+    for tz in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+        try:
+            t = int((tz / "temp").read_text().strip()) / 1000.0
+            if 5.0 < t < 120.0:
+                temp_c = round(t, 1)
+                break
+        except (OSError, ValueError):
+            continue
+
+    # Network
+    wifi_ssid = ""
+    for line in run_out(["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"]).splitlines():
+        if line.startswith("yes:"):
+            wifi_ssid = line.split(":", 1)[1]
+            break
+    lan_ip = ""
+    for line in run_out(["nmcli", "-t", "-f", "IP4.ADDRESS", "dev", "show"]).splitlines():
+        if ":" in line:
+            val = line.split(":", 1)[1].strip()
+            if val and not val.startswith("127."):
+                lan_ip = val.split("/")[0]
+                break
+    ts_ip = run_out(["tailscale", "ip", "-4"])
+
+    # YouTube target
+    yt = get_youtube_target()
+    yt_info = {"title": yt.get("title"), "url": yt.get("url")} if yt else None
+
+    # Agents summary
+    agents_json = run_out(["/usr/local/bin/sleepytube-agents", "status"], timeout=6)
+    agents = None
+    if agents_json:
+        try:
+            agents = json.loads(agents_json)
+        except json.JSONDecodeError:
+            pass
+
+    payload = {
+        "os_version": ver,
+        "live_usb": Path("/run/archiso").exists(),
+        "uptime": uptime,
+        "memory_mb": {"total": mem_total_mb, "available": mem_avail_mb},
+        "zram_swap_mb": {"total": swap_total_mb, "used": max(0, swap_total_mb - swap_free_mb)},
+        "disk_root_gb": {
+            "total": round(disk.total / (1024**3), 1),
+            "free": round(disk.free / (1024**3), 1),
+        },
+        "battery": battery,
+        "cpu_temp_c": temp_c,
+        "network": {"wifi_ssid": wifi_ssid, "lan_ip": lan_ip, "tailscale_ip": ts_ip},
+        "volume": get_volume_info(),
+        "brightness": get_brightness_info(),
+        "screen_off": blackout_active(),
+        "youtube": yt_info,
+        "agents": agents,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_screen(action: str) -> int:
+    active = blackout_active()
+    if action == "off":
+        if not active:
+            subprocess.Popen(
+                ["/usr/local/bin/sleepytube-blackout"],
+                env=live_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        print("screen: off")
+        return 0
+    if action == "on":
+        if active:
+            subprocess.run(["/usr/local/bin/sleepytube-blackout"], env=live_env(), check=False)
+        print("screen: on")
+        return 0
+    if action == "toggle":
+        subprocess.Popen(
+            ["/usr/local/bin/sleepytube-blackout"],
+            env=live_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        print("screen: toggled")
+        return 0
+    print("Usage: sleepytube-ctl screen <off|on|toggle>", file=sys.stderr)
+    return 2
+
+
+def cmd_brightness(args: list[str]) -> int:
+    if not args or args[0] == "get":
+        print(json.dumps(get_brightness_info()))
+        return 0
+    sub = args[0]
+    if sub == "set" and len(args) >= 2:
+        val = max(0, min(100, int(args[1].rstrip("%"))))
+        return subprocess.run(["brightnessctl", "-q", "set", f"{val}%"], env=live_env(), check=False).returncode
+    if sub == "up":
+        return subprocess.run(["brightnessctl", "-q", "set", "+10%"], env=live_env(), check=False).returncode
+    if sub == "down":
+        return subprocess.run(["brightnessctl", "-q", "--min-value=1", "set", "10%-"], env=live_env(), check=False).returncode
+    print("Usage: sleepytube-ctl brightness <get|set <0-100>|up|down>", file=sys.stderr)
+    return 2
+
+
+def cmd_volume(args: list[str]) -> int:
+    env = live_env()
+    if not args or args[0] == "get":
+        print(json.dumps(get_volume_info()))
+        return 0
+    sub = args[0]
+    if sub == "set" and len(args) >= 2:
+        val = max(0, min(100, int(args[1].rstrip("%"))))
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], env=env, check=False)
+        return subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{val}%"], env=env, check=False).returncode
+    if sub == "up":
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], env=env, check=False)
+        return subprocess.run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"], env=env, check=False).returncode
+    if sub == "down":
+        return subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"], env=env, check=False).returncode
+    if sub == "mute":
+        return subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"], env=env, check=False).returncode
+    if sub == "unmute":
+        return subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], env=env, check=False).returncode
+    if sub == "toggle":
+        return subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], env=env, check=False).returncode
+    print("Usage: sleepytube-ctl volume <get|set <0-100>|up|down|mute|unmute|toggle>", file=sys.stderr)
+    return 2
+
+
+def cmd_youtube(args: list[str]) -> int:
+    if not args or args[0] == "info":
+        target = get_youtube_target()
+        if not target:
+            print(json.dumps({"running": False}))
+            return 1
+        ws = target["webSocketDebuggerUrl"]
+        expr = """(() => {
+            const v = document.querySelector('video');
+            return {
+                title: document.title,
+                url: location.href,
+                paused: v ? v.paused : null,
+                currentTime: v ? Math.round(v.currentTime) : null,
+                duration: v && isFinite(v.duration) ? Math.round(v.duration) : null
+            };
+        })()"""
+        resp = cdp_call(ws, "Runtime.evaluate", {"expression": expr, "returnByValue": True})
+        val = resp.get("result", {}).get("result", {}).get("value", {})
+        print(json.dumps({"running": True, **val}, indent=2))
+        return 0
+
+    sub = args[0]
+    if sub == "restart":
+        subprocess.run(["pkill", "-x", "chromium"], check=False)
+        subprocess.Popen(
+            ["/usr/local/bin/sleepytube-browser"],
+            env=live_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        print("youtube: restarting")
+        return 0
+
+    target = get_youtube_target()
+    if not target:
+        print("ERROR: Chromium CDP not reachable on 127.0.0.1:9222.", file=sys.stderr)
+        return 1
+    ws = target["webSocketDebuggerUrl"]
+
+    if sub == "open" and len(args) >= 2:
+        url = args[1]
+        cdp_call(ws, "Page.navigate", {"url": url})
+        print(f"youtube: navigated to {url}")
+        return 0
+    if sub == "search" and len(args) >= 2:
+        q = urllib.parse.quote_plus(" ".join(args[1:]))
+        url = f"https://www.youtube.com/results?search_query={q}"
+        cdp_call(ws, "Page.navigate", {"url": url})
+        print(f"youtube: searching '{' '.join(args[1:])}'")
+        return 0
+    if sub == "play":
+        cdp_call(ws, "Runtime.evaluate", {"expression": "document.querySelector('video')?.play()"})
+        print("youtube: play")
+        return 0
+    if sub == "pause":
+        cdp_call(ws, "Runtime.evaluate", {"expression": "document.querySelector('video')?.pause()"})
+        print("youtube: pause")
+        return 0
+    if sub == "toggle":
+        expr = "(() => { const v = document.querySelector('video'); if (!v) return 'none'; if (v.paused) { v.play(); return 'playing'; } v.pause(); return 'paused'; })()"
+        resp = cdp_call(ws, "Runtime.evaluate", {"expression": expr, "returnByValue": True})
+        print(f"youtube: {resp.get('result', {}).get('result', {}).get('value', 'ok')}")
+        return 0
+    if sub == "next":
+        expr = "document.querySelector('.ytp-next-button')?.click() || 'ok'"
+        cdp_call(ws, "Runtime.evaluate", {"expression": expr})
+        print("youtube: next")
+        return 0
+
+    print("Usage: sleepytube-ctl youtube <info|open <url>|search <query>|play|pause|toggle|next|restart>", file=sys.stderr)
+    return 2
+
+
+def cmd_screenshot(args: list[str]) -> int:
+    out = args[0] if args else "/tmp/sleepytube-screenshot.png"
+    rc = subprocess.run(["grim", out], env=live_env(), check=False).returncode
+    if rc == 0:
+        print(out)
+    return rc
+
+
+def cmd_keyboard(action: str) -> int:
+    if action not in ("show", "hide", "toggle"):
+        print("Usage: sleepytube-ctl keyboard <show|hide|toggle>", file=sys.stderr)
+        return 2
+    return subprocess.run(["/usr/local/bin/keyboardpop", action], env=live_env(), check=False).returncode
+
+
+def cmd_type(args: list[str]) -> int:
+    if not args:
+        print("Usage: sleepytube-ctl type <text>", file=sys.stderr)
+        return 2
+    return subprocess.run(["wtype", " ".join(args)], env=live_env(), check=False).returncode
+
+
+def cmd_update(action: str) -> int:
+    if action not in ("check", "apply"):
+        print("Usage: sleepytube-ctl update <check|apply>", file=sys.stderr)
+        return 2
+    return subprocess.run(["sudo", "/usr/local/sbin/sleepytube-updater", action], check=False).returncode
+
+
+def cmd_power(action: str) -> int:
+    if action not in ("reboot", "poweroff"):
+        print("Usage: sleepytube-ctl power <reboot|poweroff>", file=sys.stderr)
+        return 2
+    return subprocess.run(["sudo", "systemctl", action], check=False).returncode
+
+
+USAGE = """sleepytube-ctl — Full OS control CLI for SleepyTube OS
+
+Commands:
+  status                                  Full system, YouTube, network & agent JSON
+  screen <off|on|toggle>                  Control Screen Off / blackout mode
+  brightness <get|set <0-100>|up|down>    Control LCD backlight
+  volume <get|set <0-100>|up|down|mute|unmute|toggle>
+  youtube <info|open <url>|search <query>|play|pause|toggle|next|restart>
+  screenshot [path]                       Capture live Wayland screen (grim)
+  keyboard <show|hide|toggle>             Control KeyboardPOP
+  type <text>                             Type text into focused Wayland window (wtype)
+  update <check|apply>                    Check or apply OS + Arch updates
+  power <reboot|poweroff>                 Reboot or shut down the tablet
+"""
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    cmd = argv[1]
+    rest = argv[2:]
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "screen" and rest:
+        return cmd_screen(rest[0])
+    if cmd == "brightness":
+        return cmd_brightness(rest)
+    if cmd == "volume":
+        return cmd_volume(rest)
+    if cmd == "youtube":
+        return cmd_youtube(rest)
+    if cmd == "screenshot":
+        return cmd_screenshot(rest)
+    if cmd == "keyboard" and rest:
+        return cmd_keyboard(rest[0])
+    if cmd == "type":
+        return cmd_type(rest)
+    if cmd == "update" and rest:
+        return cmd_update(rest[0])
+    if cmd == "power" and rest:
+        return cmd_power(rest[0])
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

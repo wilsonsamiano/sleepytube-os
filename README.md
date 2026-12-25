@@ -76,6 +76,24 @@ sudo dd bs=4M if=out/sleepytube-os-*.iso of=/dev/sdX conv=fsync oflag=direct sta
 | Wi-Fi / Bluetooth / Restart YouTube | Top bar **`⚙`** |
 | Emergency Terminal (with keyboard) | `Super + Enter` (`foot`) |
 
+## AI Agent Remote Control (Full OS Control from Your Phone)
+Open **Settings → AI Agents** (or run `sleepytube-agents` / `sleepytube-ctl`) to give AI agents full control of your Surface Go — including passwordless `sudo`, live Wayland control, screenshots, and direct localhost YouTube playback control:
+
+- **Google Antigravity (`agy`)**: One-tap Install, Sign In, and Start Remote Control daemon (connect from **Antigravity Mobile**).
+- **Claude Code (`claude`)**: One-tap Install, Sign In, and Start `claude remote-control` in a persistent `tmux` session (connect from **Claude Mobile → Code**).
+- **Grok (`grok`)**: One-tap Install, Sign In, and persistent `tmux` workspace ready for SSH/Tailscale or companion bridges.
+- **Other AI Agents**: One-tap Install & Launch for **OpenAI Codex CLI**, **Gemini CLI**, and **OpenCode** (plus a local terminal button for any custom agent).
+- **Tailscale & SSH**: Connect to your tailnet or toggle SSH on/off right from the touch UI (`tailscaled` is pre-enabled; `sshd` stays off until you toggle it on).
+- **Auto-loaded Agent Context**: Ships `~/AGENTS.md`, `~/CLAUDE.md`, and `~/.gemini/GEMINI.md` so every agent immediately knows the Surface Go hardware limits (no AVX/AVX2) and every `sleepytube-ctl` command.
+
+```bash
+sleepytube-ctl status
+sleepytube-ctl youtube search "rain sleep music"
+sleepytube-ctl screen off
+sleepytube-ctl volume set 35
+sleepytube-ctl screenshot /tmp/screen.png
+```
+
 ## Updating KeyboardPOP
 To pull the latest [Omarchy-KeyboardPOP](https://github.com/wilsonsamiano/Omarchy-KeyboardPOP), rebuild it for baseline `x86-64`, verify there are no AVX/AVX2 instructions, and update the ISO rootfs:
 

@@ -9,6 +9,8 @@ export QT_QPA_PLATFORM=wayland
 export LIBVA_DRIVER_NAME=iHD
 export GTK_THEME=Adwaita:dark
 export GDK_BACKEND=wayland
+export NPM_CONFIG_PREFIX="$HOME/.npm-global"
+export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:$HOME/.grok/bin:$HOME/.opencode/bin:$HOME/.npm-global/bin:$PATH"
 
 if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"

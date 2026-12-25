@@ -28,6 +28,11 @@ SAFE_SYNC_PATHS = [
     "usr/share/icons/hicolor/scalable/apps",
     "usr/share/licenses/keyboardpop",
     "home/sleepy/.config/labwc",
+    "home/sleepy/.bashrc",
+    "home/sleepy/AGENTS.md",
+    "home/sleepy/CLAUDE.md",
+    "home/sleepy/.gemini",
+    "etc/profile.d/sleepytube-agents.sh",
     "etc/chromium/policies/managed",
     "etc/NetworkManager/conf.d",
     "etc/polkit-1/rules.d",
@@ -356,14 +361,26 @@ def sync_safe_paths(airootfs: Path) -> None:
         os.chmod("/etc/sudoers.d/sleepytube", 0o440)
     if Path("/etc/polkit-1/rules.d").exists():
         os.chmod("/etc/polkit-1/rules.d", 0o750)
-    labwc_dir = Path("/home/sleepy/.config/labwc")
-    if labwc_dir.exists():
-        for root, dirs, files in os.walk(labwc_dir):
-            os.chown(root, 1000, 1000)
-            for name in dirs:
-                os.chown(os.path.join(root, name), 1000, 1000)
-            for name in files:
-                os.chown(os.path.join(root, name), 1000, 1000)
+    for owned in (
+        Path("/home/sleepy/.config/labwc"),
+        Path("/home/sleepy/.bashrc"),
+        Path("/home/sleepy/AGENTS.md"),
+        Path("/home/sleepy/CLAUDE.md"),
+        Path("/home/sleepy/.gemini"),
+    ):
+        if owned.is_symlink():
+            os.lchown(owned, 1000, 1000)
+        elif owned.is_file():
+            os.chown(owned, 1000, 1000)
+        elif owned.is_dir():
+            for root, dirs, files in os.walk(owned):
+                os.chown(root, 1000, 1000)
+                for name in dirs:
+                    p = os.path.join(root, name)
+                    os.lchown(p, 1000, 1000)
+                for name in files:
+                    p = os.path.join(root, name)
+                    os.lchown(p, 1000, 1000)
 
 
 def stream_cmd(cmd: list[str]) -> int:

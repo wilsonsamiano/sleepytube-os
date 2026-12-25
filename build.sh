@@ -31,6 +31,8 @@ chmod 755 \
     "$PROFILE_DIR/airootfs/usr/local/bin/sleepytube-blackout" \
     "$PROFILE_DIR/airootfs/usr/local/bin/sleepytube-settings" \
     "$PROFILE_DIR/airootfs/usr/local/bin/sleepytube-installer" \
+    "$PROFILE_DIR/airootfs/usr/local/bin/sleepytube-ctl" \
+    "$PROFILE_DIR/airootfs/usr/local/bin/sleepytube-agents" \
     "$PROFILE_DIR/airootfs/usr/local/bin/keyboardpop" \
     "$PROFILE_DIR/airootfs/usr/local/sbin/sleepytube-install-backend" \
     "$PROFILE_DIR/airootfs/usr/local/sbin/sleepytube-updater" \

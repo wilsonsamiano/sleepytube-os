@@ -72,6 +72,20 @@ class SettingsApp(Adw.Application):
         self.reboot_btn = None
         self._updating_channel_ui = False
         self._update_busy = False
+        self.ag_tailscale_row = None
+        self.ag_tailscale_btn = None
+        self.ag_ssh_row = None
+        self.ag_ssh_btn = None
+        self.ag_remote_group = None
+        self.ag_other_group = None
+        self.ag_remote_rows = []
+        self.ag_other_rows = []
+        self.ag_log_scroll = None
+        self.ag_log_buffer = None
+        self.ag_log_view = None
+        self.ag_status_label = None
+        self._ag_busy = False
+        self._ag_switch_updating = False
 
     def _install_css(self):
         css = b"""
@@ -96,10 +110,13 @@ class SettingsApp(Adw.Application):
     def do_command_line(self, command_line):
         args = command_line.get_arguments()
         open_wifi = "--wifi" in args
+        open_agents = "--agents" in args
         open_system = "--system" in args
         self.activate()
         if open_wifi and self.stack is not None:
             self.stack.set_visible_child_name("wifi")
+        elif open_agents and self.stack is not None:
+            self.stack.set_visible_child_name("agents")
         elif open_system and self.stack is not None:
             self.stack.set_visible_child_name("system")
         return 0
@@ -114,7 +131,7 @@ class SettingsApp(Adw.Application):
 
         win = Adw.ApplicationWindow(application=self)
         win.set_title("SleepyTube Settings")
-        win.set_default_size(680, 520)
+        win.set_default_size(760, 560)
         self.win = win
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -139,6 +156,9 @@ class SettingsApp(Adw.Application):
             "av",
             "Audio & Display",
             "preferences-desktop-display-symbolic",
+        )
+        self.stack.add_titled_with_icon(
+            self._build_agents_page(), "agents", "AI Agents", "computer-symbolic"
         )
         self.stack.add_titled_with_icon(
             self._build_system_page(), "system", "System", "emblem-system-symbolic"
@@ -941,6 +961,336 @@ class SettingsApp(Adw.Application):
         else:
             self.upd_status_label.set_text(f"Update failed (exit code {rc}). Check log below.")
         return False
+
+    # -------------------- AI Agents Tab --------------------
+    def _build_agents_page(self):
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+        box.set_margin_top(16)
+        box.set_margin_bottom(18)
+
+        # Remote Access card
+        access_group = Adw.PreferencesGroup(title="Remote Access")
+        refresh_btn = Gtk.Button(label="Refresh")
+        refresh_btn.set_valign(Gtk.Align.CENTER)
+        refresh_btn.connect("clicked", lambda _b: self._refresh_agents())
+        access_group.set_header_suffix(refresh_btn)
+
+        ts_row = Adw.ActionRow(title="Tailscale", subtitle="Checking...")
+        ts_btn = Gtk.Button(label="Connect Tailscale")
+        ts_btn.set_valign(Gtk.Align.CENTER)
+        ts_btn.connect("clicked", self._on_tailscale_clicked)
+        ts_row.add_suffix(ts_btn)
+        self.ag_tailscale_row = ts_row
+        self.ag_tailscale_btn = ts_btn
+        access_group.add(ts_row)
+
+        ssh_row = Adw.ActionRow(title="SSH Server", subtitle="Checking...")
+        ssh_btn = Gtk.Button(label="Enable SSH")
+        ssh_btn.set_valign(Gtk.Align.CENTER)
+        ssh_btn.connect("clicked", self._on_ssh_clicked)
+        ssh_row.add_suffix(ssh_btn)
+        self.ag_ssh_row = ssh_row
+        self.ag_ssh_btn = ssh_btn
+        access_group.add(ssh_row)
+
+        term_row = Adw.ActionRow(
+            title="Local Terminal",
+            subtitle="Open foot for custom agents or manual setup",
+        )
+        term_btn = Gtk.Button(label="Open Terminal")
+        term_btn.set_valign(Gtk.Align.CENTER)
+        term_btn.connect(
+            "clicked",
+            lambda _b: subprocess.Popen(
+                ["foot"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            ),
+        )
+        term_row.add_suffix(term_btn)
+        access_group.add(term_row)
+        box.append(access_group)
+
+        # Phone Remote Control Agents
+        remote_group = Adw.PreferencesGroup(
+            title="Phone Remote Control Agents",
+            description="Full OS control via passwordless sudo & sleepytube-ctl",
+        )
+        self.ag_remote_group = remote_group
+        box.append(remote_group)
+
+        # Other AI Agents
+        other_group = Adw.PreferencesGroup(title="Other AI Agents")
+        self.ag_other_group = other_group
+        box.append(other_group)
+
+        self.ag_status_label = Gtk.Label(label="")
+        self.ag_status_label.set_xalign(0)
+        self.ag_status_label.set_wrap(True)
+        self.ag_status_label.set_visible(False)
+        box.append(self.ag_status_label)
+
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_min_content_height(130)
+        log_scroll.set_visible(False)
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.ag_log_view = tv
+        self.ag_log_buffer = tv.get_buffer()
+        log_scroll.set_child(tv)
+        self.ag_log_scroll = log_scroll
+        box.append(log_scroll)
+
+        scroller.set_child(box)
+        self._refresh_agents()
+        return scroller
+
+    def _refresh_agents(self):
+        def _worker():
+            data = None
+            try:
+                out = subprocess.check_output(
+                    ["/usr/local/bin/sleepytube-agents", "status"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+                data = json.loads(out)
+            except (subprocess.SubprocessError, json.JSONDecodeError, FileNotFoundError):
+                pass
+            lan_ip = ""
+            try:
+                ip_out = subprocess.check_output(
+                    ["nmcli", "-t", "-f", "IP4.ADDRESS", "dev", "show"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                for line in ip_out.splitlines():
+                    val = line.split(":", 1)[1].strip() if ":" in line else ""
+                    if val and not val.startswith("127."):
+                        lan_ip = val.split("/")[0]
+                        break
+            except (subprocess.SubprocessError, FileNotFoundError):
+                pass
+            GLib.idle_add(self._apply_agents_status, data, lan_ip)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_agents_status(self, data, lan_ip):
+        if not data or self.ag_remote_group is None:
+            return False
+
+        # Tailscale row
+        ts = data.get("tailscale", {})
+        if ts.get("connected"):
+            self.ag_tailscale_row.set_subtitle(f"Connected: {ts.get('ip')}")
+            self.ag_tailscale_btn.set_label("Disconnect")
+            self.ag_tailscale_btn.remove_css_class("suggested-action")
+        else:
+            self.ag_tailscale_row.set_subtitle("Not connected")
+            self.ag_tailscale_btn.set_label("Connect Tailscale")
+            self.ag_tailscale_btn.add_css_class("suggested-action")
+
+        # SSH row
+        ssh = data.get("ssh", {})
+        if ssh.get("active"):
+            target_ip = ts.get("ip") or lan_ip or "<ip>"
+            self.ag_ssh_row.set_subtitle(f"Active — ssh sleepy@{target_ip}")
+            self.ag_ssh_btn.set_label("Disable SSH")
+            self.ag_ssh_btn.remove_css_class("suggested-action")
+        else:
+            self.ag_ssh_row.set_subtitle("Off (enable for SSH / Grok / remote access)")
+            self.ag_ssh_btn.set_label("Enable SSH")
+            self.ag_ssh_btn.add_css_class("suggested-action")
+
+        # Rebuild agent rows cleanly
+        for r in self.ag_remote_rows:
+            self.ag_remote_group.remove(r)
+        self.ag_remote_rows = []
+        for r in self.ag_other_rows:
+            self.ag_other_group.remove(r)
+        self.ag_other_rows = []
+
+        agents = data.get("agents", {})
+        for aid in ("agy", "claude", "grok"):
+            info = agents.get(aid)
+            if not info:
+                continue
+            installed = bool(info.get("installed"))
+            running = bool(info.get("remote_running"))
+            auto_on = bool(info.get("autostart_enabled"))
+            if not installed:
+                sub = "Not installed"
+            elif running:
+                sub = "Installed • Remote active"
+            else:
+                sub = "Installed • Remote stopped"
+
+            row = Adw.ActionRow(title=info["name"], subtitle=sub)
+
+            inst_btn = Gtk.Button(label="Reinstall" if installed else "Install")
+            inst_btn.set_valign(Gtk.Align.CENTER)
+            if not installed:
+                inst_btn.add_css_class("suggested-action")
+            inst_btn.connect("clicked", lambda _b, a=aid, n=info["name"]: self._run_agent_stream(
+                f"Installing {n}...", ["/usr/local/bin/sleepytube-agents", "install", a]
+            ))
+            row.add_suffix(inst_btn)
+
+            if installed:
+                login_btn = Gtk.Button(label="Sign In")
+                login_btn.set_valign(Gtk.Align.CENTER)
+                login_btn.connect(
+                    "clicked",
+                    lambda _b, a=aid: subprocess.Popen(
+                        ["/usr/local/bin/sleepytube-agents", "login", a],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    ),
+                )
+                row.add_suffix(login_btn)
+
+                rem_btn = Gtk.Button(label="Stop" if running else "Start Remote")
+                rem_btn.set_valign(Gtk.Align.CENTER)
+                if not running:
+                    rem_btn.add_css_class("suggested-action")
+                verb = "remote-stop" if running else "remote-start"
+                rem_btn.connect("clicked", lambda _b, a=aid, v=verb: self._run_agent_quick(
+                    ["/usr/local/bin/sleepytube-agents", v, a]
+                ))
+                row.add_suffix(rem_btn)
+
+                auto_lbl = Gtk.Label(label="Auto")
+                auto_lbl.set_valign(Gtk.Align.CENTER)
+                auto_lbl.add_css_class("dim-label")
+                row.add_suffix(auto_lbl)
+
+                sw = Gtk.Switch()
+                sw.set_valign(Gtk.Align.CENTER)
+                self._ag_switch_updating = True
+                sw.set_active(auto_on)
+                self._ag_switch_updating = False
+                sw.connect("state-set", lambda _s, state, a=aid: self._on_agent_autostart(a, state))
+                row.add_suffix(sw)
+
+            self.ag_remote_group.add(row)
+            self.ag_remote_rows.append(row)
+
+        for aid in ("codex", "gemini", "opencode"):
+            info = agents.get(aid)
+            if not info:
+                continue
+            installed = bool(info.get("installed"))
+            row = Adw.ActionRow(
+                title=info["name"],
+                subtitle="Installed" if installed else "Not installed",
+            )
+            inst_btn = Gtk.Button(label="Reinstall" if installed else "Install")
+            inst_btn.set_valign(Gtk.Align.CENTER)
+            inst_btn.connect("clicked", lambda _b, a=aid, n=info["name"]: self._run_agent_stream(
+                f"Installing {n}...", ["/usr/local/bin/sleepytube-agents", "install", a]
+            ))
+            row.add_suffix(inst_btn)
+            if installed:
+                launch_btn = Gtk.Button(label="Launch")
+                launch_btn.set_valign(Gtk.Align.CENTER)
+                launch_btn.connect(
+                    "clicked",
+                    lambda _b, a=aid: subprocess.Popen(
+                        ["/usr/local/bin/sleepytube-agents", "login", a],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    ),
+                )
+                row.add_suffix(launch_btn)
+            self.ag_other_group.add(row)
+            self.ag_other_rows.append(row)
+
+        return False
+
+    def _on_agent_autostart(self, agent_id, state):
+        if self._ag_switch_updating:
+            return False
+        mode = "on" if state else "off"
+        self._run_agent_quick(["/usr/local/bin/sleepytube-agents", "autostart", agent_id, mode])
+        return False
+
+    def _on_tailscale_clicked(self, _btn):
+        label = self.ag_tailscale_btn.get_label()
+        if label == "Disconnect":
+            self._run_agent_quick(["/usr/local/bin/sleepytube-agents", "tailscale-down"])
+        else:
+            self._run_agent_stream(
+                "Connecting Tailscale (open printed URL to sign in)...",
+                ["/usr/local/bin/sleepytube-agents", "tailscale-up"],
+            )
+
+    def _on_ssh_clicked(self, _btn):
+        label = self.ag_ssh_btn.get_label()
+        mode = "off" if label == "Disable SSH" else "on"
+        self._run_agent_quick(["/usr/local/bin/sleepytube-agents", "ssh", mode])
+
+    def _run_agent_quick(self, cmd):
+        def _worker():
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            GLib.idle_add(self._refresh_agents)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _append_agent_log(self, line: str):
+        end = self.ag_log_buffer.get_end_iter()
+        self.ag_log_buffer.insert(end, line + "\n")
+        mark = self.ag_log_buffer.create_mark(None, self.ag_log_buffer.get_end_iter(), False)
+        self.ag_log_view.scroll_mark_onscreen(mark)
+        return False
+
+    def _run_agent_stream(self, status_text: str, cmd: list[str]):
+        if self._ag_busy:
+            return
+        self._ag_busy = True
+        self.ag_status_label.set_text(status_text)
+        self.ag_status_label.set_visible(True)
+        self.ag_log_buffer.set_text("")
+        self.ag_log_scroll.set_visible(True)
+
+        def _worker():
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                for line in proc.stdout:
+                    GLib.idle_add(self._append_agent_log, line.rstrip("\n"))
+                rc = proc.wait()
+            except OSError as exc:
+                GLib.idle_add(self._append_agent_log, f"ERROR: {exc}")
+                rc = 1
+
+            def _done():
+                self._ag_busy = False
+                self.ag_status_label.set_text(
+                    "Done!" if rc == 0 else f"Finished with exit code {rc}. Check log below."
+                )
+                self._refresh_agents()
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _confirm_power(self, heading, cmd):
         dlg = Adw.MessageDialog(transient_for=self.win, heading=heading)
