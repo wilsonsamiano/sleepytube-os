@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""sleepydive-web — Live Skydive-style phone voice & screen dashboard for SleepyTube OS.
+
+Lets you view the live Surface Go screen, tap anywhere to click, trigger bedroom
+controls, and speak/type commands directly to whichever AI agent subscription
+you already have installed (Claude Code, Google Antigravity, Grok, Gemini CLI,
+Codex, OpenCode) with zero ChatGPT Pro requirement and zero local Whisper load.
+"""
+
+import hmac
+import io
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+HOME = Path(os.environ.get("HOME") or "/home/sleepy")
+TOKEN_DIR = HOME / ".config/sleepydive"
+TOKEN_FILE = TOKEN_DIR / "token"
+PORT = int(os.environ.get("SLEEPYDIVE_PORT", "8765"))
+CTL = "/usr/local/bin/sleepytube-ctl"
+AGENTS_BIN = "/usr/local/bin/sleepytube-agents"
+
+AGENT_PROMPTS = {
+    "claude": lambda p: ["claude", "-p", "--dangerously-skip-permissions", p],
+    "agy": lambda p: ["agy", "-p", p],
+    "grok": lambda p: ["grok", "-p", p],
+    "gemini": lambda p: ["gemini", "-p", p],
+    "codex": lambda p: ["codex", "exec", p],
+    "opencode": lambda p: ["opencode", "run", p],
+}
+
+
+def live_env() -> dict:
+    env = os.environ.copy()
+    env["HOME"] = str(HOME)
+    uid = os.getuid()
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    if not Path(runtime_dir).exists() and Path("/run/user/1000").exists():
+        runtime_dir = "/run/user/1000"
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["YDOTOOL_SOCKET"] = f"{runtime_dir}/.ydotool_socket"
+    if not env.get("WAYLAND_DISPLAY"):
+        socks = sorted(Path(runtime_dir).glob("wayland-*"))
+        real = [s for s in socks if not s.name.endswith(".lock")]
+        env["WAYLAND_DISPLAY"] = real[0].name if real else "wayland-0"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS") and (Path(runtime_dir) / "bus").exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
+    extra = f"{HOME}/.local/bin:{HOME}/.antigravity/bin:{HOME}/.grok/bin:{HOME}/.opencode/bin:{HOME}/.npm-global/bin"
+    env["PATH"] = f"{extra}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def ensure_token() -> str:
+    TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+    if TOKEN_FILE.exists():
+        tok = TOKEN_FILE.read_text(errors="replace").strip()
+        if tok:
+            return tok
+    tok = secrets.token_urlsafe(18)
+    TOKEN_FILE.write_text(tok + "\n")
+    os.chmod(TOKEN_FILE, 0o600)
+    return tok
+
+
+def blackout_active() -> bool:
+    pid_file = Path(live_env()["XDG_RUNTIME_DIR"]) / "sleepytube-blackout.pid"
+    if not pid_file.exists():
+        return False
+    try:
+        os.kill(int(pid_file.read_text().strip()), 0)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def make_placeholder_jpeg(text: str = "Screen Off — Audio Playing") -> bytes:
+    im = Image.new("RGB", (960, 640), (6, 6, 10))
+    draw = ImageDraw.Draw(im)
+    draw.text((340, 310), text, fill=(170, 176, 200))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=70)
+    return buf.getvalue()
+
+
+def capture_frame_jpeg(max_width: int = 960) -> bytes:
+    if blackout_active():
+        return make_placeholder_jpeg("Screen Off — Tap Wake or Ask an Agent")
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp_png = Path(tf.name)
+    try:
+        rc = subprocess.run(
+            ["grim", str(tmp_png)], env=live_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False
+        )
+        if rc.returncode != 0 or not tmp_png.exists() or tmp_png.stat().st_size == 0:
+            return make_placeholder_jpeg("Display Unavailable")
+        with Image.open(tmp_png) as im:
+            rgb = im.convert("RGB")
+            if rgb.width > max_width:
+                nh = int(round(rgb.height * (max_width / float(rgb.width))))
+                rgb = rgb.resize((max_width, nh), Image.Resampling.BILINEAR)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=68)
+            return buf.getvalue()
+    except (subprocess.SubprocessError, OSError):
+        return make_placeholder_jpeg("Capture Error")
+    finally:
+        tmp_png.unlink(missing_ok=True)
+
+
+def get_screen_size() -> tuple[int, int]:
+    try:
+        out = subprocess.check_output(
+            [CTL, "screen-size"], env=live_env(), text=True, stderr=subprocess.DEVNULL, timeout=4
+        ).strip()
+        d = json.loads(out)
+        return int(d["width"]), int(d["height"])
+    except (subprocess.SubprocessError, ValueError, KeyError, json.JSONDecodeError):
+        return 1200, 800
+
+
+def get_installed_agents() -> list[dict]:
+    try:
+        out = subprocess.check_output(
+            [AGENTS_BIN, "status"], env=live_env(), text=True, stderr=subprocess.DEVNULL, timeout=6
+        )
+        data = json.loads(out).get("agents", {})
+        return [
+            {"id": aid, "name": info.get("name", aid), "installed": bool(info.get("installed"))}
+            for aid, info in data.items()
+        ]
+    except (subprocess.SubprocessError, ValueError, json.JSONDecodeError, FileNotFoundError):
+        env_path = live_env()["PATH"]
+        return [
+            {"id": aid, "name": aid.upper(), "installed": bool(shutil.which(aid, path=env_path))}
+            for aid in AGENT_PROMPTS
+        ]
+
+
+def render_index_html() -> str:
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>SleepyDive — Live Control</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #07070a; color: #e4e4e7; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .wrap { max-width: 780px; margin: 0 auto; padding: 10px 12px 24px; display: flex; flex-direction: column; gap: 10px; }
+  header { display: flex; align-items: center; justify-content: space-between; }
+  h1 { margin: 0; font-size: 18px; font-weight: 700; }
+  .badge { font-size: 12px; color: #a1a1aa; }
+  .screen-box { position: relative; background: #000; border: 1px solid #27272a; border-radius: 12px; overflow: hidden; }
+  #screen { display: block; width: 100%; height: auto; cursor: crosshair; touch-action: manipulation; }
+  .controls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  button { background: #18181b; color: #f4f4f5; border: 1px solid #27272a; border-radius: 10px; padding: 10px 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  button:active { background: #27272a; }
+  button.primary { background: #4f46e5; border-color: #6366f1; }
+  button.mic-active { background: #dc2626; border-color: #ef4444; }
+  .prompt-card { background: #111115; border: 1px solid #27272a; border-radius: 12px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  select, input[type=text] { background: #18181b; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 10px; padding: 10px; font-size: 14px; }
+  input[type=text] { flex: 1; min-width: 0; }
+  #reply { background: #09090b; border: 1px solid #27272a; border-radius: 8px; padding: 10px; font-size: 13px; white-space: pre-wrap; max-height: 220px; overflow-y: auto; color: #d4d4d8; display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>SleepyDive</h1>
+    <span class="badge" id="statusBadge">Connecting...</span>
+  </header>
+
+  <div class="screen-box">
+    <img id="screen" alt="Surface Go live screen" />
+  </div>
+
+  <div class="controls">
+    <button class="primary" onclick="ctl('screen',['toggle'])">🌙 Screen Off</button>
+    <button onclick="ctl('youtube',['toggle'])">⏯ Play/Pause</button>
+    <button onclick="ctl('volume',['down'])">🔊 −</button>
+    <button onclick="ctl('volume',['up'])">🔊 +</button>
+    <button onclick="ctl('brightness',['down'])">☀ −</button>
+    <button onclick="ctl('brightness',['up'])">☀ +</button>
+    <button onclick="typePrompt()">⌨ Type</button>
+    <button onclick="refreshInfo()">↻ Refresh</button>
+  </div>
+
+  <div class="prompt-card">
+    <div class="row">
+      <select id="agentSel" style="flex:1"></select>
+      <button id="micBtn" onclick="toggleMic()">🎤 Speak</button>
+    </div>
+    <div class="row">
+      <input id="promptInput" type="text" placeholder="Tell your agent what to do on the Surface Go..." onkeydown="if(event.key==='Enter')sendPrompt()" />
+      <button class="primary" id="sendBtn" onclick="sendPrompt()">Send</button>
+    </div>
+    <div id="reply"></div>
+  </div>
+</div>
+
+<script>
+const params = new URLSearchParams(location.search);
+let token = params.get('token') || sessionStorage.getItem('sd_token') || '';
+if (!token) {
+  token = prompt('Enter SleepyDive access token:') || '';
+}
+if (token) sessionStorage.setItem('sd_token', token);
+
+let logicalW = 1200, logicalH = 800;
+const img = document.getElementById('screen');
+const badge = document.getElementById('statusBadge');
+const replyBox = document.getElementById('reply');
+
+function apiUrl(p) {
+  return p + (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+}
+
+async function apiPost(path, body) {
+  const r = await fetch(apiUrl(path), {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
+    body: JSON.stringify(body),
+  });
+  return r.json();
+}
+
+function refreshFrame() {
+  if (document.hidden) return;
+  const next = new Image();
+  next.onload = () => { img.src = next.src; };
+  next.src = apiUrl('/api/frame.jpg?t=' + Date.now());
+}
+
+img.addEventListener('click', async (ev) => {
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const x = Math.round(((ev.clientX - rect.left) / rect.width) * logicalW);
+  const y = Math.round(((ev.clientY - rect.top) / rect.height) * logicalH);
+  badge.textContent = `Tap (${x}, ${y})`;
+  await apiPost('/api/click', {x, y, button: 'left'});
+  setTimeout(refreshFrame, 250);
+});
+
+async function ctl(command, args) {
+  await apiPost('/api/ctl', {command, args});
+  setTimeout(refreshFrame, 300);
+}
+
+async function typePrompt() {
+  const text = prompt('Type text on the Surface Go:');
+  if (text) {
+    await apiPost('/api/type', {text});
+    setTimeout(refreshFrame, 250);
+  }
+}
+
+async function refreshInfo() {
+  try {
+    const r = await fetch(apiUrl('/api/info'));
+    if (r.status === 401) { badge.textContent = 'Invalid token'; return; }
+    const d = await r.json();
+    logicalW = d.width || 1200;
+    logicalH = d.height || 800;
+    badge.textContent = d.screen_off ? 'Screen Off' : `${logicalW}×${logicalH} live`;
+    const sel = document.getElementById('agentSel');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    const installed = (d.agents || []).filter(a => a.installed);
+    const list = installed.length ? installed : (d.agents || []);
+    for (const a of list) {
+      const opt = document.createElement('option');
+      opt.value = a.id;
+      opt.textContent = a.name + (a.installed ? '' : ' (not installed)');
+      sel.appendChild(opt);
+    }
+    if (prev) sel.value = prev;
+  } catch (e) {
+    badge.textContent = 'Offline';
+  }
+}
+
+async function sendPrompt() {
+  const input = document.getElementById('promptInput');
+  const sendBtn = document.getElementById('sendBtn');
+  const agent = document.getElementById('agentSel').value;
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  sendBtn.disabled = true;
+  replyBox.style.display = 'block';
+  replyBox.textContent = `Running ${agent}...`;
+  try {
+    const d = await apiPost('/api/prompt', {agent, prompt: text});
+    replyBox.textContent = d.output || d.error || 'Done.';
+  } catch (e) {
+    replyBox.textContent = 'Request failed: ' + e;
+  } finally {
+    sendBtn.disabled = false;
+    refreshFrame();
+  }
+}
+
+// Phone browser native voice input (Web Speech API — zero Surface Go CPU load)
+let recog = null;
+function toggleMic() {
+  const btn = document.getElementById('micBtn');
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    alert('Voice input is not supported in this mobile browser. Use the text box instead.');
+    return;
+  }
+  if (recog) { recog.stop(); recog = null; btn.classList.remove('mic-active'); btn.textContent = '🎤 Speak'; return; }
+  recog = new SR();
+  recog.lang = 'en-US';
+  recog.interimResults = false;
+  btn.classList.add('mic-active');
+  btn.textContent = '⏹ Listening';
+  recog.onresult = (ev) => {
+    const text = ev.results[0][0].transcript;
+    document.getElementById('promptInput').value = text;
+    sendPrompt();
+  };
+  recog.onerror = () => {};
+  recog.onend = () => { recog = null; btn.classList.remove('mic-active'); btn.textContent = '🎤 Speak'; };
+  recog.start();
+}
+
+refreshInfo();
+refreshFrame();
+setInterval(refreshFrame, 650);
+setInterval(refreshInfo, 10000);
+</script>
+</body>
+</html>
+"""
+
+
+class SleepyDiveHandler(BaseHTTPRequestHandler):
+    token = ""
+
+    def log_message(self, _fmt, *_args):
+        return
+
+    def _authorized(self) -> bool:
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        cand = (qs.get("token") or [""])[0]
+        if not cand:
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                cand = auth[7:].strip()
+        return bool(cand) and hmac.compare_digest(cand, self.token)
+
+    def _send_json(self, code: int, data: dict) -> None:
+        raw = json.dumps(data).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(length, 65536))
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, json.JSONDecodeError):
+            return {}
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/":
+            raw = render_index_html().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if not self._authorized():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+
+        if parsed.path == "/api/info":
+            w, h = get_screen_size()
+            self._send_json(
+                200,
+                {
+                    "width": w,
+                    "height": h,
+                    "screen_off": blackout_active(),
+                    "agents": get_installed_agents(),
+                },
+            )
+            return
+
+        if parsed.path == "/api/frame.jpg":
+            jpg = capture_frame_jpeg()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(jpg)))
+            self.end_headers()
+            self.wfile.write(jpg)
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if not self._authorized():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        body = self._read_json()
+
+        if parsed.path == "/api/click":
+            x, y = int(body.get("x", 0)), int(body.get("y", 0))
+            btn = str(body.get("button", "left"))
+            res = subprocess.run([CTL, "click", str(x), str(y), btn], env=live_env(), check=False)
+            self._send_json(200, {"ok": res.returncode == 0})
+            return
+
+        if parsed.path == "/api/type":
+            text = str(body.get("text", ""))
+            res = subprocess.run([CTL, "type", text], env=live_env(), check=False)
+            self._send_json(200, {"ok": res.returncode == 0})
+            return
+
+        if parsed.path == "/api/ctl":
+            cmd = str(body.get("command", ""))
+            args = [str(a) for a in (body.get("args") or [])]
+            if cmd not in ("screen", "volume", "brightness", "youtube", "keyboard"):
+                self._send_json(400, {"error": "Disallowed command"})
+                return
+            res = subprocess.run([CTL, cmd, *args], env=live_env(), capture_output=True, text=True, check=False)
+            self._send_json(200, {"ok": res.returncode == 0, "output": (res.stdout + res.stderr).strip()})
+            return
+
+        if parsed.path == "/api/prompt":
+            agent_id = str(body.get("agent", "claude"))
+            prompt = str(body.get("prompt", "")).strip()
+            if not prompt:
+                self._send_json(400, {"error": "Empty prompt"})
+                return
+            builder = AGENT_PROMPTS.get(agent_id)
+            if not builder:
+                self._send_json(400, {"error": f"Unknown agent: {agent_id}"})
+                return
+            cmd = builder(prompt)
+            try:
+                res = subprocess.run(
+                    cmd,
+                    cwd=str(HOME),
+                    env=live_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+                out = (res.stdout + res.stderr).strip() or "Done."
+                self._send_json(200, {"ok": res.returncode == 0, "output": out[:16000]})
+            except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+
+def main() -> int:
+    token = ensure_token()
+    SleepyDiveHandler.token = token
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), SleepyDiveHandler)
+    print(f"SleepyDive listening on http://0.0.0.0:{PORT}/?token={token}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

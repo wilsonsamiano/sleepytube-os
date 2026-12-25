@@ -31,6 +31,7 @@ def live_env() -> dict:
     if not Path(runtime_dir).exists() and Path("/run/user/1000").exists():
         runtime_dir = "/run/user/1000"
     env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["YDOTOOL_SOCKET"] = f"{runtime_dir}/.ydotool_socket"
 
     if not env.get("WAYLAND_DISPLAY"):
         socks = sorted(Path(runtime_dir).glob("wayland-*"))
@@ -451,12 +452,125 @@ def cmd_youtube(args: list[str]) -> int:
     return 2
 
 
+def get_screen_size() -> tuple[int, int]:
+    """Return logical (width, height) of the active Wayland output."""
+    out = run_out(["wlr-randr"])
+    cur_w, cur_h, scale = 0, 0, 1.0
+    for line in out.splitlines():
+        s = line.strip()
+        if "px" in s and "(current)" in s:
+            tok = s.split()[0]
+            if "x" in tok:
+                try:
+                    cur_w, cur_h = (int(p) for p in tok.split("x", 1))
+                except ValueError:
+                    pass
+        elif s.startswith("Scale:"):
+            try:
+                scale = float(s.split(":", 1)[1].strip())
+            except ValueError:
+                scale = 1.0
+    if cur_w > 0 and cur_h > 0:
+        return int(round(cur_w / scale)), int(round(cur_h / scale))
+    return 1200, 800
+
+
+def cmd_move(args: list[str]) -> int:
+    if len(args) < 2:
+        print("Usage: sleepytube-ctl move <x> <y>", file=sys.stderr)
+        return 2
+    x, y = int(args[0]), int(args[1])
+    return subprocess.run(
+        ["ydotool", "mousemove", "--absolute", "-x", str(x), "-y", str(y)],
+        env=live_env(),
+        check=False,
+    ).returncode
+
+
+def cmd_click(args: list[str], double: bool = False) -> int:
+    if len(args) < 2:
+        print("Usage: sleepytube-ctl click <x> <y> [left|right|middle]", file=sys.stderr)
+        return 2
+    x, y = int(args[0]), int(args[1])
+    btn = args[2].lower() if len(args) >= 3 else "left"
+    code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(btn, "0xC0")
+    env = live_env()
+    subprocess.run(
+        ["ydotool", "mousemove", "--absolute", "-x", str(x), "-y", str(y)],
+        env=env,
+        check=False,
+    )
+    click_cmd = ["ydotool", "click", "--repeat", "2", code] if double else ["ydotool", "click", code]
+    return subprocess.run(click_cmd, env=env, check=False).returncode
+
+
+def cmd_scroll(args: list[str]) -> int:
+    if not args or args[0] not in ("up", "down"):
+        print("Usage: sleepytube-ctl scroll <up|down> [steps]", file=sys.stderr)
+        return 2
+    steps = int(args[1]) if len(args) >= 2 else 3
+    delta = steps if args[0] == "up" else -steps
+    return subprocess.run(
+        ["ydotool", "mousemove", "-w", "-x", "0", "-y", str(delta)],
+        env=live_env(),
+        check=False,
+    ).returncode
+
+
+def cmd_key(args: list[str]) -> int:
+    if not args:
+        print("Usage: sleepytube-ctl key <keyname>", file=sys.stderr)
+        return 2
+    return subprocess.run(["wtype", "-k", args[0]], env=live_env(), check=False).returncode
+
+
 def cmd_screenshot(args: list[str]) -> int:
-    out = args[0] if args else "/tmp/sleepytube-screenshot.png"
-    rc = subprocess.run(["grim", out], env=live_env(), check=False).returncode
-    if rc == 0:
+    use_jpeg = False
+    max_width = None
+    out = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--jpeg":
+            use_jpeg = True
+        elif a == "--max-width" and i + 1 < len(args):
+            i += 1
+            max_width = int(args[i])
+        elif out is None:
+            out = a
+        i += 1
+    if out is None:
+        out = "/tmp/sleepytube-screenshot.jpg" if use_jpeg else "/tmp/sleepytube-screenshot.png"
+    if out.lower().endswith((".jpg", ".jpeg")):
+        use_jpeg = True
+
+    if not use_jpeg and max_width is None:
+        rc = subprocess.run(["grim", out], env=live_env(), check=False).returncode
+        if rc == 0:
+            print(out)
+        return rc
+
+    import tempfile
+    from PIL import Image
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp_png = Path(tf.name)
+    try:
+        rc = subprocess.run(["grim", str(tmp_png)], env=live_env(), check=False).returncode
+        if rc != 0:
+            return rc
+        with Image.open(tmp_png) as im:
+            if max_width and im.width > max_width:
+                nh = int(round(im.height * (max_width / float(im.width))))
+                im = im.resize((max_width, nh), Image.Resampling.LANCZOS)
+            if use_jpeg:
+                im.convert("RGB").save(out, format="JPEG", quality=80, optimize=True)
+            else:
+                im.save(out)
         print(out)
-    return rc
+        return 0
+    finally:
+        tmp_png.unlink(missing_ok=True)
 
 
 def cmd_keyboard(action: str) -> int:
@@ -492,10 +606,16 @@ USAGE = """sleepytube-ctl — Full OS control CLI for SleepyTube OS
 Commands:
   status                                  Full system, YouTube, network & agent JSON
   screen <off|on|toggle>                  Control Screen Off / blackout mode
+  screen-size                             Logical Wayland screen dimensions JSON
   brightness <get|set <0-100>|up|down>    Control LCD backlight
   volume <get|set <0-100>|up|down|mute|unmute|toggle>
   youtube <info|open <url>|search <query>|play|pause|toggle|next|restart>
-  screenshot [path]                       Capture live Wayland screen (grim)
+  screenshot [path] [--jpeg] [--max-width N]
+  move <x> <y>                            Move virtual pointer (ydotool)
+  click <x> <y> [left|right|middle]       Click at logical (x, y) (ydotool)
+  doubleclick <x> <y>                     Double-click at logical (x, y)
+  scroll <up|down> [steps]                Scroll vertically (ydotool)
+  key <keyname>                           Press a named key (wtype -k)
   keyboard <show|hide|toggle>             Control KeyboardPOP
   type <text>                             Type text into focused Wayland window (wtype)
   update <check|apply>                    Check or apply OS + Arch updates
@@ -511,6 +631,10 @@ def main(argv: list[str]) -> int:
     rest = argv[2:]
     if cmd == "status":
         return cmd_status()
+    if cmd == "screen-size":
+        w, h = get_screen_size()
+        print(json.dumps({"width": w, "height": h}))
+        return 0
     if cmd == "screen" and rest:
         return cmd_screen(rest[0])
     if cmd == "brightness":
@@ -521,6 +645,16 @@ def main(argv: list[str]) -> int:
         return cmd_youtube(rest)
     if cmd == "screenshot":
         return cmd_screenshot(rest)
+    if cmd == "move":
+        return cmd_move(rest)
+    if cmd == "click":
+        return cmd_click(rest, double=False)
+    if cmd == "doubleclick":
+        return cmd_click(rest, double=True)
+    if cmd == "scroll":
+        return cmd_scroll(rest)
+    if cmd == "key":
+        return cmd_key(rest)
     if cmd == "keyboard" and rest:
         return cmd_keyboard(rest[0])
     if cmd == "type":

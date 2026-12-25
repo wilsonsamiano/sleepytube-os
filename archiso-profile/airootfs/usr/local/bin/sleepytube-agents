@@ -185,6 +185,45 @@ def ssh_status() -> dict:
     return {"active": active, "enabled": enabled}
 
 
+def sleepydive_status() -> dict:
+    tok_file = HOME / ".config/sleepydive/token"
+    token = tok_file.read_text(errors="replace").strip() if tok_file.exists() else ""
+    return {
+        "running": unit_is_active("sleepydive"),
+        "autostart": unit_is_enabled("sleepydive"),
+        "port": int(os.environ.get("SLEEPYDIVE_PORT", "8765")),
+        "token": token,
+    }
+
+
+def write_sleepydive_unit() -> Path:
+    UNIT_DIR.mkdir(parents=True, exist_ok=True)
+    path = UNIT_DIR / unit_name("sleepydive")
+    content = f"""[Unit]
+Description=SleepyDive Live Phone Voice & Screen Control
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={HOME}
+Environment="HOME={HOME}"
+Environment="PATH={AGENT_PATH}"
+Environment="XDG_RUNTIME_DIR=/run/user/1000"
+Environment="WAYLAND_DISPLAY=wayland-0"
+Environment="YDOTOOL_SOCKET=/run/user/1000/.ydotool_socket"
+Environment="DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+ExecStart=/usr/local/bin/sleepydive-web
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"""
+    path.write_text(content)
+    return path
+
+
 def cmd_status() -> int:
     agents_out = {}
     for aid, spec in AGENTS.items():
@@ -199,10 +238,23 @@ def cmd_status() -> int:
         }
     payload = {
         "agents": agents_out,
+        "sleepydive": sleepydive_status(),
         "tailscale": tailscale_status(),
         "ssh": ssh_status(),
     }
     print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_update_installed() -> int:
+    updated = 0
+    for aid, spec in AGENTS.items():
+        if find_bin(spec["bin"]):
+            updated += 1
+            print(f"==> Updating {spec['name']}...", flush=True)
+            cmd_install(aid)
+    if updated == 0:
+        print("==> No AI agent CLIs installed yet; nothing to update.", flush=True)
     return 0
 
 
@@ -257,6 +309,25 @@ def cmd_remote(agent_id: str, action: str) -> int:
     if agent_id not in AGENTS or not AGENTS[agent_id]["remote_supported"]:
         print(f"ERROR: Remote daemon not supported for '{agent_id}'", file=sys.stderr)
         return 2
+def cmd_remote(agent_id: str, action: str) -> int:
+    if agent_id == "sleepydive":
+        env = agent_env()
+        if action == "start":
+            write_sleepydive_unit()
+            subprocess.run(["systemctl", "--user", "daemon-reload"], env=env, check=False)
+            return subprocess.run(["systemctl", "--user", "start", unit_name("sleepydive")], env=env, check=False).returncode
+        if action == "stop":
+            return subprocess.run(["systemctl", "--user", "stop", unit_name("sleepydive")], env=env, check=False).returncode
+        if action in ("on", "off"):
+            write_sleepydive_unit()
+            subprocess.run(["systemctl", "--user", "daemon-reload"], env=env, check=False)
+            verb = "enable" if action == "on" else "disable"
+            return subprocess.run(["systemctl", "--user", verb, unit_name("sleepydive")], env=env, check=False).returncode
+        return 2
+
+    if agent_id not in AGENTS or not AGENTS[agent_id]["remote_supported"]:
+        print(f"ERROR: Remote daemon not supported for '{agent_id}'", file=sys.stderr)
+        return 2
     env = agent_env()
     if action == "start":
         write_user_unit(agent_id)
@@ -303,10 +374,11 @@ USAGE = """sleepytube-agents — Manage AI agents & remote phone access
 Commands:
   status
   install <agy|claude|grok|codex|gemini|opencode>
+  update-installed
   login <agy|claude|grok|codex|gemini|opencode>
-  remote-start <agy|claude|grok>
-  remote-stop <agy|claude|grok>
-  autostart <agy|claude|grok> <on|off>
+  remote-start <agy|claude|grok|sleepydive>
+  remote-stop <agy|claude|grok|sleepydive>
+  autostart <agy|claude|grok|sleepydive> <on|off>
   tailscale-up | tailscale-down
   ssh <on|off>
 """
@@ -319,6 +391,8 @@ def main(argv: list[str]) -> int:
     sub = argv[1]
     if sub == "status":
         return cmd_status()
+    if sub == "update-installed":
+        return cmd_update_installed()
     if sub == "install" and len(argv) >= 3:
         return cmd_install(argv[2])
     if sub == "login" and len(argv) >= 3:

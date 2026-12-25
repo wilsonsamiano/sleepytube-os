@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""sleepydive-mcp — Skydive-style Computer-Use MCP server for SleepyTube OS.
+
+Runs over stdio JSON-RPC 2.0 so Claude Code, Google Antigravity (`agy`),
+Gemini CLI, Codex, Grok, or any MCP client can see the live Wayland screen,
+click/move/scroll with ydotool, type/press keys with wtype, control YouTube
+and bedroom hardware via sleepytube-ctl, and run shell commands.
+"""
+
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from PIL import Image
+
+CTL = "/usr/local/bin/sleepytube-ctl"
+
+
+def live_env() -> dict:
+    env = os.environ.copy()
+    uid = os.getuid()
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    if not Path(runtime_dir).exists() and Path("/run/user/1000").exists():
+        runtime_dir = "/run/user/1000"
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["YDOTOOL_SOCKET"] = f"{runtime_dir}/.ydotool_socket"
+    if not env.get("WAYLAND_DISPLAY"):
+        socks = sorted(Path(runtime_dir).glob("wayland-*"))
+        real = [s for s in socks if not s.name.endswith(".lock")]
+        env["WAYLAND_DISPLAY"] = real[0].name if real else "wayland-0"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS") and (Path(runtime_dir) / "bus").exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
+    home = env.get("HOME") or "/home/sleepy"
+    extra = f"{home}/.local/bin:{home}/.antigravity/bin:{home}/.grok/bin:{home}/.opencode/bin:{home}/.npm-global/bin"
+    env["PATH"] = f"{extra}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def get_logical_screen_size() -> tuple[int, int]:
+    try:
+        out = subprocess.check_output(
+            [CTL, "screen-size"], env=live_env(), text=True, stderr=subprocess.DEVNULL, timeout=4
+        ).strip()
+        data = json.loads(out)
+        return int(data["width"]), int(data["height"])
+    except (subprocess.SubprocessError, ValueError, KeyError, json.JSONDecodeError):
+        return 1200, 800
+
+
+def tool_screen_capture(args: dict) -> dict:
+    max_width = max(320, min(1920, int(args.get("max_width", 1200))))
+    lw, lh = get_logical_screen_size()
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp_png = Path(tf.name)
+    try:
+        rc = subprocess.run(
+            ["grim", str(tmp_png)], env=live_env(), stderr=subprocess.PIPE, text=True, timeout=10, check=False
+        )
+        if rc.returncode != 0:
+            return {"isError": True, "content": [{"type": "text", "text": f"grim failed: {rc.stderr.strip()}"}]}
+        with Image.open(tmp_png) as im:
+            rgb = im.convert("RGB")
+            if rgb.width > max_width:
+                nh = int(round(rgb.height * (max_width / float(rgb.width))))
+                rgb = rgb.resize((max_width, nh), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=78, optimize=True)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            img_w, img_h = rgb.size
+    finally:
+        tmp_png.unlink(missing_ok=True)
+
+    meta = {
+        "image_width": img_w,
+        "image_height": img_h,
+        "logical_width": lw,
+        "logical_height": lh,
+        "note": "Use logical_width x logical_height coordinates for mouse_click/mouse_move.",
+    }
+    return {
+        "content": [
+            {"type": "image", "data": b64, "mimeType": "image/jpeg"},
+            {"type": "text", "text": json.dumps(meta)},
+        ]
+    }
+
+
+def run_ctl(cmd_args: list[str], timeout: int = 20) -> dict:
+    try:
+        res = subprocess.run(
+            [CTL, *cmd_args],
+            env=live_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        out = (res.stdout + res.stderr).strip() or "ok"
+        return {
+            "isError": res.returncode != 0,
+            "content": [{"type": "text", "text": out[:16000]}],
+        }
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+
+
+def handle_tool_call(name: str, args: dict) -> dict:
+    if name == "screen_capture":
+        return tool_screen_capture(args)
+    if name == "mouse_click":
+        x, y = int(args["x"]), int(args["y"])
+        if args.get("double"):
+            return run_ctl(["doubleclick", str(x), str(y)])
+        button = str(args.get("button", "left"))
+        return run_ctl(["click", str(x), str(y), button])
+    if name == "mouse_move":
+        return run_ctl(["move", str(int(args["x"])), str(int(args["y"]))])
+    if name == "mouse_scroll":
+        direction = str(args.get("direction", "down"))
+        steps = int(args.get("steps", 3))
+        return run_ctl(["scroll", direction, str(steps)])
+    if name == "keyboard_type":
+        return run_ctl(["type", str(args["text"])])
+    if name == "keyboard_key":
+        return run_ctl(["key", str(args["key"])])
+    if name == "youtube_control":
+        action = str(args["action"])
+        val = str(args.get("value", "")).strip()
+        cmd = ["youtube", action]
+        if val:
+            cmd.append(val)
+        return run_ctl(cmd)
+    if name == "os_control":
+        command = str(args["command"])
+        val = str(args.get("value", "")).strip()
+        cmd = [command]
+        if val:
+            cmd.extend(val.split())
+        return run_ctl(cmd, timeout=180 if command == "update" else 20)
+    if name == "run_shell":
+        shell_cmd = str(args["command"])
+        timeout = max(1, min(180, int(args.get("timeout", 30))))
+        try:
+            res = subprocess.run(
+                ["/bin/bash", "-lc", shell_cmd],
+                env=live_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            combined = f"exit_code={res.returncode}\n{res.stdout}{res.stderr}".strip()
+            return {
+                "isError": res.returncode != 0,
+                "content": [{"type": "text", "text": combined[:16000]}],
+            }
+        except (subprocess.SubprocessError, OSError) as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+    return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
+
+
+TOOLS = [
+    {
+        "name": "screen_capture",
+        "description": "Capture the live Wayland screen on SleepyTube OS as a JPEG image with logical screen dimensions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_width": {"type": "integer", "description": "Maximum image width in pixels (default 1200)."}
+            },
+        },
+    },
+    {
+        "name": "mouse_click",
+        "description": "Move pointer to logical (x, y) and click on the live screen using ydotool.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "double": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "mouse_move",
+        "description": "Move pointer to logical (x, y) coordinates on the screen.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+        },
+    },
+    {
+        "name": "mouse_scroll",
+        "description": "Scroll vertically on the currently focused window.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["direction"],
+            "properties": {
+                "direction": {"type": "string", "enum": ["up", "down"]},
+                "steps": {"type": "integer", "default": 3},
+            },
+        },
+    },
+    {
+        "name": "keyboard_type",
+        "description": "Type text into the focused Wayland window using wtype.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["text"],
+            "properties": {"text": {"type": "string"}},
+        },
+    },
+    {
+        "name": "keyboard_key",
+        "description": "Press a named key (e.g. Return, Escape, Tab, BackSpace, space, Up, Down, Left, Right).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["key"],
+            "properties": {"key": {"type": "string"}},
+        },
+    },
+    {
+        "name": "youtube_control",
+        "description": "Control the live YouTube window directly via localhost CDP.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["info", "open", "search", "play", "pause", "toggle", "next", "restart"],
+                },
+                "value": {"type": "string", "description": "URL for open or query for search."},
+            },
+        },
+    },
+    {
+        "name": "os_control",
+        "description": "Control SleepyTube OS hardware and system actions via sleepytube-ctl.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "enum": ["status", "screen", "volume", "brightness", "keyboard", "update", "power"],
+                },
+                "value": {"type": "string", "description": "Optional arguments (e.g. 'off', 'set 40', 'check')."},
+            },
+        },
+    },
+    {
+        "name": "run_shell",
+        "description": "Execute a bash command with live Wayland/agent environment and passwordless sudo access.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "integer", "default": 30},
+            },
+        },
+    },
+]
+
+
+def send(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def handle_message(msg: dict) -> None:
+    method = msg.get("method", "")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "sleepydive", "version": "1.0.0"},
+                },
+            }
+        )
+    elif method.startswith("notifications/"):
+        return
+    elif method == "ping":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        name = params.get("name", "")
+        arguments = params.get("arguments") or {}
+        result = handle_tool_call(name, arguments)
+        send({"jsonrpc": "2.0", "id": msg_id, "result": result})
+    elif msg_id is not None:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        )
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(msg, dict):
+            handle_message(msg)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

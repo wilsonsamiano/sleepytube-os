@@ -22,12 +22,22 @@ sleepytube-ctl youtube info                        # Current YouTube title, URL,
 sleepytube-ctl youtube open <url>                  # Navigate live YouTube window without restarting
 sleepytube-ctl youtube search "rain sleep music"   # Search directly inside live YouTube window
 sleepytube-ctl youtube play|pause|toggle|next|restart
-sleepytube-ctl screenshot /tmp/screen.png          # Capture live Wayland screen (grim)
+sleepytube-ctl screenshot /tmp/screen.png [--jpeg] [--max-width 1200]
+sleepytube-ctl screen-size                         # Logical Wayland screen width/height JSON
+sleepytube-ctl move <x> <y>                        # Move virtual pointer (ydotool)
+sleepytube-ctl click <x> <y> [left|right|middle]   # Click logical (x, y) (ydotool)
+sleepytube-ctl doubleclick <x> <y>                 # Double-click logical (x, y)
+sleepytube-ctl scroll up|down [steps]              # Scroll vertically (ydotool)
+sleepytube-ctl key <Return|Escape|Tab|...>         # Press named key (wtype -k)
 sleepytube-ctl keyboard show|hide|toggle           # Control KeyboardPOP
 sleepytube-ctl type "hello"                        # Inject text into focused Wayland window (wtype)
-sleepytube-ctl update check|apply                  # Check or apply OS + Arch updates
+sleepytube-ctl update check|apply                  # Check or apply OS + Arch + agent updates
 sleepytube-ctl power reboot|poweroff               # Reboot or shut down tablet
 ```
+
+## SleepyDive (Skydive-Style Computer Use)
+- **MCP server:** `/usr/local/bin/sleepydive-mcp` (pre-registered in `~/.claude.json`, `~/.gemini/settings.json`, `~/.gemini/antigravity/mcp_config.json`) exposes `screen_capture`, `mouse_click`, `mouse_move`, `mouse_scroll`, `keyboard_type`, `keyboard_key`, `youtube_control`, `os_control`, and `run_shell`.
+- **Phone Web UI:** `/usr/local/bin/sleepydive-web` (port `8765`, token in `~/.config/sleepydive/token`) — manage via `sleepytube-agents remote-start|remote-stop sleepydive`.
 
 ## Remote Agents CLI: `sleepytube-agents`
 ```bash

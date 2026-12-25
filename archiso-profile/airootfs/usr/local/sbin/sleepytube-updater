@@ -40,6 +40,9 @@ SAFE_SYNC_PATHS = [
     "etc/sysctl.d",
     "etc/systemd/journald.conf.d",
     "etc/systemd/logind.conf.d",
+    "etc/modules-load.d/uinput.conf",
+    "etc/systemd/user/ydotool.service",
+    "etc/systemd/user/default.target.wants/ydotool.service",
     "etc/systemd/zram-generator.conf",
     "etc/systemd/system/sleepytube-update-check.service",
     "etc/systemd/system/sleepytube-update-check.timer",
@@ -426,7 +429,24 @@ def apply_ota_release(repo: str, tag: str) -> None:
         airootfs = airootfs_matches[0]
 
         validate_airootfs(airootfs)
-        emit_progress(86, f"Applying SleepyTube OS {tag} files...")
+        emit_progress(83, "Syncing any newly added OS packages...")
+        pkg_file = airootfs.parent / "packages.x86_64"
+        if pkg_file.exists():
+            pkgs = [
+                ln.strip()
+                for ln in pkg_file.read_text(errors="replace").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            if pkgs:
+                stream_cmd(["pacman", "-S", "--needed", "--noconfirm", *pkgs])
+                cache_dir = Path("/var/cache/pacman/pkg")
+                if cache_dir.exists():
+                    for pf in cache_dir.glob("*.pkg.tar.*"):
+                        try:
+                            pf.unlink()
+                        except OSError:
+                            pass
+        emit_progress(88, f"Applying SleepyTube OS {tag} files...")
         sync_safe_paths(airootfs)
         VERSION_FILE.write_text(f"{tag}\n")
         subprocess.run(["systemctl", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -500,6 +520,10 @@ def cmd_apply(force: bool = False) -> int:
             return 1
     else:
         emit_progress(92, f"SleepyTube OS files already up to date ({cur_ver}).")
+
+    emit_progress(94, "Updating installed AI agent CLIs (if any)...")
+    if Path("/usr/local/bin/sleepytube-agents").exists():
+        stream_cmd(["sudo", "-u", "sleepy", "/usr/local/bin/sleepytube-agents", "update-installed"])
 
     emit_progress(96, "Saving update status and syncing storage...")
     status = {

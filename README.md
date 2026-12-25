@@ -84,6 +84,9 @@ Open **Settings → AI Agents** (or run `sleepytube-agents` / `sleepytube-ctl`) 
 - **Grok (`grok`)**: One-tap Install, Sign In, and persistent `tmux` workspace ready for SSH/Tailscale or companion bridges.
 - **Other AI Agents**: One-tap Install & Launch for **OpenAI Codex CLI**, **Gemini CLI**, and **OpenCode** (plus a local terminal button for any custom agent).
 - **Tailscale & SSH**: Connect to your tailnet or toggle SSH on/off right from the touch UI (`tailscaled` is pre-enabled; `sshd` stays off until you toggle it on).
+- **SleepyDive (Skydive-style live voice + screen control):** Open the tokenized phone dashboard (`http://<tailscale-or-lan-ip>:8765/?token=...`, shown in **Settings → AI Agents**) to view the live Surface Go screen, tap anywhere to click via `ydotool`, trigger bedroom buttons, and speak/type commands directly to your own **Claude Code**, **Antigravity**, **Grok**, **Gemini CLI**, **Codex**, or **OpenCode** subscription (uses your phone's mic via Web Speech API — zero local Whisper CPU load).
+- **Pre-registered Computer-Use MCP (`sleepydive-mcp`):** Auto-configured for Claude, Gemini CLI, and Antigravity with `screen_capture`, `mouse_click`, `mouse_move`, `mouse_scroll`, `keyboard_type`, `keyboard_key`, `youtube_control`, `os_control`, and `run_shell`.
+- **Unified One-Tap Updates:** **Settings → System → Update Now** updates Arch packages, syncs newly added OS packages from `packages.x86_64`, updates SleepyTube OS + KeyboardPOP, and updates all installed AI agent CLIs.
 - **Auto-loaded Agent Context**: Ships `~/AGENTS.md`, `~/CLAUDE.md`, and `~/.gemini/GEMINI.md` so every agent immediately knows the Surface Go hardware limits (no AVX/AVX2) and every `sleepytube-ctl` command.
 
 ```bash

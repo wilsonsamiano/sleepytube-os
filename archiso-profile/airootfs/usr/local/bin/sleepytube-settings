@@ -76,6 +76,10 @@ class SettingsApp(Adw.Application):
         self.ag_tailscale_btn = None
         self.ag_ssh_row = None
         self.ag_ssh_btn = None
+        self.ag_sd_row = None
+        self.ag_sd_btn = None
+        self.ag_sd_sw = None
+        self.ag_sd_running = False
         self.ag_remote_group = None
         self.ag_other_group = None
         self.ag_remote_rows = []
@@ -1017,6 +1021,33 @@ class SettingsApp(Adw.Application):
         access_group.add(term_row)
         box.append(access_group)
 
+        # SleepyDive — Live Skydive-style Phone Voice + Screen Control
+        sd_group = Adw.PreferencesGroup(
+            title="SleepyDive (Live Voice + Screen Control)",
+            description="Skydive-style live screen, tap-to-click, and voice control using your own Claude / Antigravity / Grok / Gemini subscriptions",
+        )
+        sd_row = Adw.ActionRow(title="SleepyDive Web Dashboard", subtitle="Checking...")
+        sd_btn = Gtk.Button(label="Start")
+        sd_btn.set_valign(Gtk.Align.CENTER)
+        sd_btn.connect("clicked", self._on_sleepydive_clicked)
+        sd_row.add_suffix(sd_btn)
+
+        sd_auto_lbl = Gtk.Label(label="Auto")
+        sd_auto_lbl.set_valign(Gtk.Align.CENTER)
+        sd_auto_lbl.add_css_class("dim-label")
+        sd_row.add_suffix(sd_auto_lbl)
+
+        sd_sw = Gtk.Switch()
+        sd_sw.set_valign(Gtk.Align.CENTER)
+        sd_sw.connect("state-set", lambda _s, state: self._on_agent_autostart("sleepydive", state))
+        sd_row.add_suffix(sd_sw)
+
+        self.ag_sd_row = sd_row
+        self.ag_sd_btn = sd_btn
+        self.ag_sd_sw = sd_sw
+        sd_group.add(sd_row)
+        box.append(sd_group)
+
         # Phone Remote Control Agents
         remote_group = Adw.PreferencesGroup(
             title="Phone Remote Control Agents",
@@ -1111,6 +1142,29 @@ class SettingsApp(Adw.Application):
             self.ag_ssh_row.set_subtitle("Off (enable for SSH / Grok / remote access)")
             self.ag_ssh_btn.set_label("Enable SSH")
             self.ag_ssh_btn.add_css_class("suggested-action")
+
+        # SleepyDive row
+        sd = data.get("sleepydive", {})
+        sd_running = bool(sd.get("running"))
+        self.ag_sd_running = sd_running
+        if self.ag_sd_row is not None:
+            target_ip = ts.get("ip") or lan_ip or "<ip>"
+            port = sd.get("port", 8765)
+            tok = sd.get("token", "")
+            if sd_running and tok:
+                self.ag_sd_row.set_subtitle(f"http://{target_ip}:{port}/?token={tok}")
+            elif sd_running:
+                self.ag_sd_row.set_subtitle(f"Running on port {port} (generating token...)")
+            else:
+                self.ag_sd_row.set_subtitle("Stopped — tap Start to launch phone control UI")
+            self.ag_sd_btn.set_label("Stop" if sd_running else "Start")
+            if sd_running:
+                self.ag_sd_btn.remove_css_class("suggested-action")
+            else:
+                self.ag_sd_btn.add_css_class("suggested-action")
+            self._ag_switch_updating = True
+            self.ag_sd_sw.set_active(bool(sd.get("autostart")))
+            self._ag_switch_updating = False
 
         # Rebuild agent rows cleanly
         for r in self.ag_remote_rows:
@@ -1240,6 +1294,10 @@ class SettingsApp(Adw.Application):
         label = self.ag_ssh_btn.get_label()
         mode = "off" if label == "Disable SSH" else "on"
         self._run_agent_quick(["/usr/local/bin/sleepytube-agents", "ssh", mode])
+
+    def _on_sleepydive_clicked(self, _btn):
+        verb = "remote-stop" if self.ag_sd_running else "remote-start"
+        self._run_agent_quick(["/usr/local/bin/sleepytube-agents", verb, "sleepydive"])
 
     def _run_agent_quick(self, cmd):
         def _worker():
