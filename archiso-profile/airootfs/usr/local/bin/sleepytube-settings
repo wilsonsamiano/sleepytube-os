@@ -2,8 +2,13 @@
 """SleepyTube OS touch-friendly Settings app (Wi-Fi, Audio/Display, System)."""
 
 import json
+import os
+import pty
+import re
+import select
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import gi
@@ -40,6 +45,120 @@ def signal_bars(sig: int) -> str:
     return "▂___"
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
+_RSSI_RE = re.compile(r"(-?\d+)")
+_PASSKEY_RE = re.compile(r"(?:Passkey|PIN code):\s*([0-9]+)", re.I)
+_CONFIRM_RE = re.compile(r"Confirm passkey\s+([0-9]+).*\(yes/no\)", re.I)
+_AUTH_RE = re.compile(r"(?:Authorize service|Request authorization).*\(yes/no\)", re.I)
+
+
+def _is_mac_name(name: str, mac: str) -> bool:
+    s = (name or "").strip()
+    if not s:
+        return True
+    if s.replace("-", ":").upper() == mac.strip().upper():
+        return True
+    return bool(_MAC_RE.match(s))
+
+
+def parse_bt_info(mac: str, raw_name: str, info_text: str) -> dict:
+    """Parse `bluetoothctl info <mac>` output into display & sorting metadata."""
+    bt_name = ""
+    alias = ""
+    icon = ""
+    connected = False
+    paired = False
+    rssi = None
+    uuids = []
+
+    for line in (info_text or "").splitlines():
+        s = line.strip()
+        if s.startswith("Name:"):
+            bt_name = s.split(":", 1)[1].strip()
+        elif s.startswith("Alias:"):
+            alias = s.split(":", 1)[1].strip()
+        elif s.startswith("Icon:"):
+            icon = s.split(":", 1)[1].strip().lower()
+        elif s == "Connected: yes":
+            connected = True
+        elif s == "Paired: yes":
+            paired = True
+        elif s.startswith("RSSI:"):
+            rest = s.split(":", 1)[1].strip()
+            m_paren = re.search(r"\((-?\d+)\)", rest)
+            m = m_paren or _RSSI_RE.search(rest)
+            if m:
+                try:
+                    rssi = int(m.group(1))
+                except ValueError:
+                    rssi = None
+        elif s.startswith("UUID:"):
+            uuids.append(s.lower())
+
+    if bt_name and not _is_mac_name(bt_name, mac):
+        display_name = bt_name
+    elif raw_name and not _is_mac_name(raw_name, mac):
+        display_name = raw_name.strip()
+    elif alias and not _is_mac_name(alias, mac):
+        display_name = alias
+    else:
+        display_name = mac
+
+    has_name = not _is_mac_name(display_name, mac)
+    uuid_blob = "\n".join(uuids)
+    name_low = display_name.lower()
+
+    if (
+        icon.startswith("input-keyboard")
+        or "00001124" in uuid_blob
+        or "00001812" in uuid_blob
+        or "keyboard" in name_low
+    ):
+        category, glyph, priority = "Keyboard", "⌨", 0
+    elif icon.startswith("input-mouse") or "mouse" in name_low:
+        category, glyph, priority = "Mouse", "🖱", 0
+    elif icon.startswith("audio-") or "0000110b" in uuid_blob:
+        category, glyph, priority = "Audio", "🔊", 0
+    elif icon == "phone":
+        category, glyph, priority = "Phone", "📱", 1
+    elif icon == "computer":
+        category, glyph, priority = "Computer", "💻", 1
+    else:
+        category, glyph, priority = "Device", "ᛒ", 1 if has_name else 2
+
+    return {
+        "mac": mac,
+        "name": display_name,
+        "has_name": has_name,
+        "connected": connected,
+        "paired": paired,
+        "rssi": rssi,
+        "category": category,
+        "glyph": glyph,
+        "priority": priority,
+    }
+
+
+def filter_and_sort_bt_devices(devices: list[dict], show_unnamed: bool) -> tuple[list[dict], int]:
+    """Filter out unnamed BLE beacons unless requested, and sort most relevant first."""
+    visible = [
+        d for d in devices
+        if show_unnamed or d["connected"] or d["paired"] or d["has_name"]
+    ]
+    hidden_count = len(devices) - len(visible)
+    visible.sort(
+        key=lambda d: (
+            not d["connected"],
+            not d["paired"],
+            d["priority"],
+            -(d["rssi"] if d["rssi"] is not None else -999),
+            d["name"].lower(),
+        )
+    )
+    return visible, hidden_count
+
+
 class SettingsApp(Adw.Application):
     def __init__(self):
         super().__init__(
@@ -59,6 +178,11 @@ class SettingsApp(Adw.Application):
         self.bri_scale = None
         self.bt_listbox = None
         self.bt_status_label = None
+        self.bt_scan_btn = None
+        self.bt_unnamed_toggle = None
+        self.bt_show_unnamed = False
+        self._bt_devices_cache = []
+        self._bt_busy = False
         self._updating_sliders = False
         self.upd_version_label = None
         self.upd_status_label = None
@@ -460,13 +584,29 @@ class SettingsApp(Adw.Application):
         box.append(bri_group)
 
         # Bluetooth
-        bt_group = Adw.PreferencesGroup(title="Bluetooth Speakers")
-        bt_scan_btn = Gtk.Button(label="Scan Bluetooth")
-        bt_scan_btn.set_valign(Gtk.Align.CENTER)
+        bt_group = Adw.PreferencesGroup(title="Bluetooth Devices")
+        bt_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bt_controls.set_valign(Gtk.Align.CENTER)
+
+        bt_unnamed = Gtk.ToggleButton(label="Show unnamed")
+        bt_unnamed.set_active(False)
+        bt_unnamed.connect("toggled", self._on_bt_unnamed_toggled)
+        self.bt_unnamed_toggle = bt_unnamed
+        bt_controls.append(bt_unnamed)
+
+        bt_scan_btn = Gtk.Button(label="Scan")
+        bt_scan_btn.add_css_class("suggested-action")
         bt_scan_btn.connect("clicked", lambda _b: self._refresh_bluetooth(scan=True))
-        bt_group.set_header_suffix(bt_scan_btn)
-        self.bt_status_label = Gtk.Label(label="Tap Scan Bluetooth to find paired or nearby speakers.")
+        self.bt_scan_btn = bt_scan_btn
+        bt_controls.append(bt_scan_btn)
+
+        bt_group.set_header_suffix(bt_controls)
+        self.bt_status_label = Gtk.Label(
+            label="Put your keyboard or speaker in pairing mode, then tap Scan."
+        )
         self.bt_status_label.set_halign(Gtk.Align.START)
+        self.bt_status_label.set_xalign(0)
+        self.bt_status_label.set_wrap(True)
         self.bt_status_label.add_css_class("dim-label")
         bt_group.add(self.bt_status_label)
         box.append(bt_group)
@@ -548,9 +688,26 @@ class SettingsApp(Adw.Application):
             stderr=subprocess.DEVNULL,
         )
 
-    def _refresh_bluetooth(self, scan=False):
+    def _on_bt_unnamed_toggled(self, btn):
+        self.bt_show_unnamed = bool(btn.get_active())
+        self._apply_bluetooth(self._bt_devices_cache)
+
+    def _set_bt_status(self, text: str):
         if self.bt_status_label is not None:
-            self.bt_status_label.set_text("Scanning Bluetooth..." if scan else "Bluetooth devices")
+            self.bt_status_label.set_text(text)
+        return False
+
+    def _refresh_bluetooth(self, scan=False, status_override=None):
+        if self._bt_busy:
+            return
+        self._bt_busy = True
+        if self.bt_scan_btn is not None:
+            self.bt_scan_btn.set_sensitive(False)
+            self.bt_scan_btn.set_label("Scanning..." if scan else "Refreshing...")
+        if self.bt_status_label is not None and status_override is None:
+            self.bt_status_label.set_text(
+                "Scanning for Bluetooth devices (8s)..." if scan else "Refreshing Bluetooth devices..."
+            )
 
         def _worker():
             subprocess.run(
@@ -562,10 +719,10 @@ class SettingsApp(Adw.Application):
             )
             if scan:
                 subprocess.run(
-                    ["bluetoothctl", "--timeout", "5", "scan", "on"],
+                    ["bluetoothctl", "--timeout", "8", "scan", "on"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=8,
+                    timeout=12,
                     check=False,
                 )
             devices = []
@@ -578,8 +735,9 @@ class SettingsApp(Adw.Application):
                 )
                 for line in out.splitlines():
                     parts = line.split(None, 2)
-                    if len(parts) == 3 and parts[0] == "Device":
-                        mac, name = parts[1], parts[2]
+                    if len(parts) >= 2 and parts[0] == "Device":
+                        mac = parts[1]
+                        raw_name = parts[2] if len(parts) >= 3 else ""
                         info = subprocess.run(
                             ["bluetoothctl", "info", mac],
                             capture_output=True,
@@ -587,26 +745,68 @@ class SettingsApp(Adw.Application):
                             timeout=3,
                             check=False,
                         ).stdout
-                        connected = "Connected: yes" in info
-                        devices.append({"mac": mac, "name": name, "connected": connected})
+                        devices.append(parse_bt_info(mac, raw_name, info))
             except (subprocess.SubprocessError, FileNotFoundError):
                 pass
-            GLib.idle_add(self._apply_bluetooth, devices)
+            GLib.idle_add(self._finish_bt_refresh, devices, status_override)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _apply_bluetooth(self, devices):
+    def _finish_bt_refresh(self, devices, status_override=None):
+        self._bt_busy = False
+        if self.bt_scan_btn is not None:
+            self.bt_scan_btn.set_sensitive(True)
+            self.bt_scan_btn.set_label("Scan")
+        return self._apply_bluetooth(devices, status_override=status_override)
+
+    def _apply_bluetooth(self, devices, status_override=None):
+        self._bt_devices_cache = devices
         if self.bt_listbox is None or self.bt_status_label is None:
             return False
-        self.bt_status_label.set_text(f"Found {len(devices)} device(s)")
+        visible, hidden = filter_and_sort_bt_devices(devices, self.bt_show_unnamed)
+        if status_override is not None:
+            self.bt_status_label.set_text(status_override)
+        elif hidden > 0:
+            self.bt_status_label.set_text(
+                f"Showing {len(visible)} named device(s) ({hidden} unnamed hidden)"
+            )
+        else:
+            self.bt_status_label.set_text(f"Found {len(visible)} device(s)")
         while (child := self.bt_listbox.get_first_child()) is not None:
             self.bt_listbox.remove(child)
-        if not devices:
-            self.bt_listbox.append(Adw.ActionRow(title="No Bluetooth devices found"))
+        if not visible:
+            empty = Adw.ActionRow(
+                title="No named Bluetooth devices found",
+                subtitle="Put your keyboard or speaker in pairing mode and tap Scan (or enable Show unnamed).",
+            )
+            self.bt_listbox.append(empty)
             return False
-        for dev in devices:
-            row = Adw.ActionRow(title=dev["name"], subtitle=dev["mac"])
-            btn = Gtk.Button(label="Disconnect" if dev["connected"] else "Connect")
+        for dev in visible:
+            row = Adw.ActionRow(title=f"{dev['glyph']}  {dev['name']}")
+            parts = []
+            if dev["connected"]:
+                parts.append("Connected")
+            elif dev["paired"]:
+                parts.append("Paired")
+            parts.append(dev["category"])
+            if dev["rssi"] is not None:
+                parts.append(f"{dev['rssi']} dBm")
+            parts.append(dev["mac"])
+            row.set_subtitle("  •  ".join(parts))
+
+            if dev["paired"] and not dev["connected"]:
+                forget_btn = Gtk.Button(label="Forget")
+                forget_btn.set_valign(Gtk.Align.CENTER)
+                forget_btn.connect("clicked", lambda _b, d=dev: self._forget_bt(d))
+                row.add_suffix(forget_btn)
+
+            if dev["connected"]:
+                btn_label = "Disconnect"
+            elif dev["paired"]:
+                btn_label = "Connect"
+            else:
+                btn_label = "Pair & Connect"
+            btn = Gtk.Button(label=btn_label)
             btn.set_valign(Gtk.Align.CENTER)
             if not dev["connected"]:
                 btn.add_css_class("suggested-action")
@@ -615,20 +815,45 @@ class SettingsApp(Adw.Application):
             self.bt_listbox.append(row)
         return False
 
-    def _toggle_bt(self, dev):
+    def _forget_bt(self, dev):
         mac = dev["mac"]
-        action = "disconnect" if dev["connected"] else "connect"
-        self.bt_status_label.set_text(f"{action.title()}ing {dev['name']}...")
+        self._set_bt_status(f"Forgetting {dev['name']}...")
 
         def _worker():
-            if action == "connect":
+            subprocess.run(
+                ["bluetoothctl", "remove", mac],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                check=False,
+            )
+            GLib.idle_add(self._refresh_bluetooth, False, f"Forgot {dev['name']}.")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _toggle_bt(self, dev):
+        mac = dev["mac"]
+        name = dev["name"]
+        if dev["connected"]:
+            self._set_bt_status(f"Disconnecting {name}...")
+
+            def _disconnect():
                 subprocess.run(
-                    ["bluetoothctl", "pair", mac],
+                    ["bluetoothctl", "disconnect", mac],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=10,
                     check=False,
                 )
+                GLib.idle_add(self._refresh_bluetooth, False, f"Disconnected {name}.")
+
+            threading.Thread(target=_disconnect, daemon=True).start()
+            return
+
+        if dev["paired"]:
+            self._set_bt_status(f"Connecting to {name}...")
+
+            def _connect():
                 subprocess.run(
                     ["bluetoothctl", "trust", mac],
                     stdout=subprocess.DEVNULL,
@@ -636,16 +861,152 @@ class SettingsApp(Adw.Application):
                     timeout=5,
                     check=False,
                 )
+                res = subprocess.run(
+                    ["bluetoothctl", "connect", mac],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                    check=False,
+                )
+                ok = res.returncode == 0
+                msg = (
+                    f"Connected to {name}!"
+                    if ok
+                    else f"Could not connect {name}: {(res.stderr or res.stdout).strip()[:100]}"
+                )
+                GLib.idle_add(self._refresh_bluetooth, False, msg)
+
+            threading.Thread(target=_connect, daemon=True).start()
+            return
+
+        self._set_bt_status(f"Pairing with {name}...")
+
+        def _pair_and_connect():
+            paired_ok = False
+            err_msg = "Pairing timed out."
+            master_fd = None
+            slave_fd = None
+            proc = None
+            try:
+                master_fd, slave_fd = pty.openpty()
+                proc = subprocess.Popen(
+                    ["bluetoothctl"],
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    close_fds=True,
+                )
+                os.close(slave_fd)
+                slave_fd = None
+
+                for cmd in (b"power on\n", b"agent DisplayYesNo\n", b"default-agent\n", f"pair {mac}\n".encode()):
+                    os.write(master_fd, cmd)
+                    time.sleep(0.15)
+
+                deadline = time.monotonic() + 25.0
+                buf = ""
+                seen_passkey = None
+                while time.monotonic() < deadline:
+                    r, _, _ = select.select([master_fd], [], [], 0.25)
+                    if not r:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+                    buf = _ANSI_RE.sub("", buf).replace("\r", "")
+                    lines = buf.split("\n")
+                    buf = lines[-1]
+                    done = False
+                    for line in lines[:-1] + ([buf] if ("(yes/no)" in buf or _PASSKEY_RE.search(buf)) else []):
+                        clean = line.strip()
+                        if not clean:
+                            continue
+                        m_pk = _PASSKEY_RE.search(clean)
+                        if m_pk:
+                            code = m_pk.group(1)
+                            if code != seen_passkey:
+                                seen_passkey = code
+                                GLib.idle_add(
+                                    self._set_bt_status,
+                                    f"⌨ Type {code} and press Enter on {name}!",
+                                )
+                        if _CONFIRM_RE.search(clean) or _AUTH_RE.search(clean):
+                            os.write(master_fd, b"yes\n")
+                            GLib.idle_add(
+                                self._set_bt_status,
+                                f"Confirming pairing with {name}...",
+                            )
+                            if clean == buf:
+                                buf = ""
+                        if "Pairing successful" in clean or "Already Exists" in clean:
+                            paired_ok = True
+                            done = True
+                            break
+                        if "Failed to pair" in clean:
+                            err_msg = clean
+                            paired_ok = False
+                            done = True
+                            break
+                    if done:
+                        break
+            except OSError as exc:
+                err_msg = str(exc)
+            finally:
+                if slave_fd is not None:
+                    try:
+                        os.close(slave_fd)
+                    except OSError:
+                        pass
+                if master_fd is not None:
+                    try:
+                        os.write(master_fd, b"quit\n")
+                    except OSError:
+                        pass
+                    try:
+                        os.close(master_fd)
+                    except OSError:
+                        pass
+                if proc is not None:
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+
+            if not paired_ok:
+                GLib.idle_add(self._refresh_bluetooth, False, f"Could not pair {name}: {err_msg}")
+                return
+
             subprocess.run(
-                ["bluetoothctl", action, mac],
+                ["bluetoothctl", "trust", mac],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=10,
+                timeout=5,
                 check=False,
             )
-            GLib.idle_add(self._refresh_bluetooth, False)
+            res = subprocess.run(
+                ["bluetoothctl", "connect", mac],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+            if res.returncode == 0:
+                msg = f"Connected to {name}!"
+            else:
+                msg = f"Paired {name}, connect failed: {(res.stderr or res.stdout).strip()[:100]}"
+            GLib.idle_add(self._refresh_bluetooth, False, msg)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_pair_and_connect, daemon=True).start()
 
     # -------------------- System Tab --------------------
     def _build_system_page(self):
