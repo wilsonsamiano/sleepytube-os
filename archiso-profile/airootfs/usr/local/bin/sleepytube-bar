@@ -738,53 +738,89 @@ class SleepyBarApp(Adw.Application):
             self.win_box.append(btn)
         return False
 
-    def _flash_button(self, btn, original: str):
+    def _flash_button(self, btn, flash_text: str, original: str):
         if btn is None:
-            return
-        btn.set_label("✓")
+            return False
+        btn.set_label(flash_text)
         GLib.timeout_add(900, lambda: (btn.set_label(original), False)[1])
+        return False
 
     def _active_is_foot(self) -> bool:
         active = self.toplevels.active_window()
         return bool(active and (active.get("app_id") or "").lower() == "foot")
 
+    def _sync_primary_to_clipboard(self) -> tuple[bool, bool]:
+        """Ensure regular clipboard holds data (mirroring primary if needed).
+
+        Returns (has_text, tool_available).
+        """
+        try:
+            cur = subprocess.run(
+                ["wl-paste", "--no-newline"],
+                capture_output=True,
+                timeout=1,
+                check=False,
+            )
+            if cur.returncode == 0 and cur.stdout:
+                return True, True
+            prim = subprocess.run(
+                ["wl-paste", "--primary", "--no-newline"],
+                capture_output=True,
+                timeout=1,
+                check=False,
+            )
+            if prim.returncode == 0 and prim.stdout:
+                subprocess.run(
+                    ["wl-copy"],
+                    input=prim.stdout,
+                    timeout=1,
+                    check=False,
+                )
+                return True, True
+            return False, True
+        except FileNotFoundError:
+            return False, False
+        except subprocess.SubprocessError:
+            return False, False
+
     def _on_copy_clicked(self, _btn):
-        if self._active_is_foot():
-            run_async(["wtype", "-M", "ctrl", "-M", "shift", "-k", "c", "-m", "shift", "-m", "ctrl"])
-        else:
-            run_async(["wtype", "-M", "ctrl", "-k", "c", "-m", "ctrl"])
-        self._flash_button(self.copy_btn, "Copy")
+        is_foot = self._active_is_foot()
+
+        def _worker():
+            time.sleep(0.06)
+            cmd = (
+                ["wtype", "-k", "XF86Copy"]
+                if is_foot
+                else ["wtype", "-M", "ctrl", "-k", "c", "-m", "ctrl"]
+            )
+            try:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    check=False,
+                )
+            except (subprocess.SubprocessError, FileNotFoundError):
+                pass
+            time.sleep(0.15)
+            has_text, tool_ok = self._sync_primary_to_clipboard()
+            flash = "✓" if (has_text or not tool_ok) else "Empty"
+            GLib.idle_add(self._flash_button, self.copy_btn, flash, "Copy")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_paste_clicked(self, _btn):
         is_foot = self._active_is_foot()
 
         def _worker():
-            # Sync primary selection into clipboard if clipboard is empty
-            try:
-                cur = subprocess.run(
-                    ["wl-paste", "--no-newline"],
-                    capture_output=True,
-                    timeout=1,
-                    check=False,
-                )
-                if cur.returncode != 0 or not cur.stdout:
-                    prim = subprocess.run(
-                        ["wl-paste", "--primary", "--no-newline"],
-                        capture_output=True,
-                        timeout=1,
-                        check=False,
-                    )
-                    if prim.returncode == 0 and prim.stdout:
-                        subprocess.run(
-                            ["wl-copy"],
-                            input=prim.stdout,
-                            timeout=1,
-                            check=False,
-                        )
-            except (subprocess.SubprocessError, FileNotFoundError):
-                pass
+            has_text, tool_ok = self._sync_primary_to_clipboard()
+            if tool_ok and not has_text:
+                GLib.idle_add(self._flash_button, self.paste_btn, "Empty", "Paste")
+                return
+            time.sleep(0.06)
             cmd = (
-                ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+                ["wtype", "-k", "XF86Paste"]
                 if is_foot
                 else ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
             )
@@ -797,9 +833,9 @@ class SleepyBarApp(Adw.Application):
                 )
             except OSError:
                 pass
+            GLib.idle_add(self._flash_button, self.paste_btn, "✓", "Paste")
 
         threading.Thread(target=_worker, daemon=True).start()
-        self._flash_button(self.paste_btn, "Paste")
 
     def _on_youtube_home(self, _btn):
         hid = self.toplevels.find_youtube_handle()

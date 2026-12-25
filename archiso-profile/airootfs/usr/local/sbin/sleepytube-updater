@@ -29,6 +29,7 @@ SAFE_SYNC_PATHS = [
     "usr/share/licenses/keyboardpop",
     "home/sleepy/.config/labwc",
     "home/sleepy/.config/foot",
+    "home/sleepy/.config/chromium-flags.conf",
     "home/sleepy/.bashrc",
     "home/sleepy/AGENTS.md",
     "home/sleepy/CLAUDE.md",
@@ -404,6 +405,7 @@ def sync_safe_paths(airootfs: Path) -> None:
     for owned in (
         Path("/home/sleepy/.config/labwc"),
         Path("/home/sleepy/.config/foot"),
+        Path("/home/sleepy/.config/chromium-flags.conf"),
         Path("/home/sleepy/.bashrc"),
         Path("/home/sleepy/AGENTS.md"),
         Path("/home/sleepy/CLAUDE.md"),

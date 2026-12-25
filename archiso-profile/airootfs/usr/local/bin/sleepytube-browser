@@ -24,6 +24,9 @@ while [[ ! -f "$EXIT_FLAG" ]]; do
         --user-data-dir="$PROFILE_DIR" \
         --ozone-platform=wayland \
         --force-dark-mode \
+        --touch-events=enabled \
+        --enable-touch-drag-drop \
+        --top-chrome-touch-ui=enabled \
         --enable-wayland-ime \
         --wayland-text-input-version=3 \
         --enable-features=VaapiVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxGL \

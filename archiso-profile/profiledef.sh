@@ -33,6 +33,7 @@ file_permissions=(
   ["/home/sleepy/.config/labwc/themerc-override"]="1000:1000:0644"
   ["/home/sleepy/.config/foot"]="1000:1000:0755"
   ["/home/sleepy/.config/foot/foot.ini"]="1000:1000:0644"
+  ["/home/sleepy/.config/chromium-flags.conf"]="1000:1000:0644"
   ["/usr/local/bin/sleepytube-session"]="0:0:0755"
   ["/usr/local/bin/sleepytube-browser"]="0:0:0755"
   ["/usr/local/bin/sleepytube-bar"]="0:0:0755"
