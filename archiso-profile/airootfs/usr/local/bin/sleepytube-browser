@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -u
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+EXIT_FLAG="$RUNTIME_DIR/sleepytube-exiting"
+PROFILE_DIR="$HOME/.config/sleepytube-chromium"
+YOUTUBE_URL="https://www.youtube.com"
+
+mkdir -p "$PROFILE_DIR"
+
+# Prevent duplicate wrapper loops
+LOCK_FILE="$RUNTIME_DIR/sleepytube-browser.lock"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    exit 0
+fi
+
+# Clear stale Chromium singleton locks after unclean shutdown
+rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonSocket" "$PROFILE_DIR/SingletonCookie"
+
+while [[ ! -f "$EXIT_FLAG" ]]; do
+    chromium \
+        --app="$YOUTUBE_URL" \
+        --user-data-dir="$PROFILE_DIR" \
+        --ozone-platform=wayland \
+        --enable-wayland-ime \
+        --wayland-text-input-version=3 \
+        --enable-features=VaapiVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxGL \
+        --ignore-gpu-blocklist \
+        --enable-gpu-rasterization \
+        --enable-zero-copy \
+        --disable-background-timer-throttling \
+        --disable-backgrounding-occluded-windows \
+        --disable-renderer-backgrounding \
+        --autoplay-policy=no-user-gesture-required \
+        --no-first-run \
+        --no-default-browser-check \
+        --password-store=basic \
+        --start-maximized \
+        --disable-session-crashed-bubble \
+        --disable-infobars \
+        >/dev/null 2>&1 || true
+
+    [[ -f "$EXIT_FLAG" ]] && break
+    sleep 1
+done

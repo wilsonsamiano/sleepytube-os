@@ -1,0 +1,10 @@
+work/
+out/
+test-disk.qcow2
+test-ovmf-vars.fd
+*.iso
+*.iso.sha256
+SHA256SUMS.txt
+__pycache__/
+*.pyc
+.DS_Store

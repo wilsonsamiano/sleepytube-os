@@ -1,0 +1,68 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>0</gap>
+    <adaptiveSync>no</adaptiveSync>
+  </core>
+
+  <theme>
+    <name>Adwaita-dark</name>
+    <cornerRadius>10</cornerRadius>
+    <font place="ActiveWindow">
+      <name>Sans</name>
+      <size>11</size>
+    </font>
+  </theme>
+
+  <keyboard>
+    <default/>
+    <repeatRate>35</repeatRate>
+    <repeatDelay>400</repeatDelay>
+
+    <!-- Surface Go short power press toggles Screen Off / Blackout -->
+    <keybind key="XF86PowerOff">
+      <action name="Execute" command="/usr/local/bin/sleepytube-blackout"/>
+    </keybind>
+
+    <!-- Hardware volume buttons -->
+    <keybind key="XF86AudioRaiseVolume">
+      <action name="Execute" command="wpctl set-mute @DEFAULT_AUDIO_SINK@ 0"/>
+      <action name="Execute" command="wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+"/>
+    </keybind>
+    <keybind key="XF86AudioLowerVolume">
+      <action name="Execute" command="wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"/>
+    </keybind>
+    <keybind key="XF86AudioMute">
+      <action name="Execute" command="wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"/>
+    </keybind>
+
+    <!-- Brightness buttons (if Type Cover attached) -->
+    <keybind key="XF86MonBrightnessUp">
+      <action name="Execute" command="brightnessctl set +10%"/>
+    </keybind>
+    <keybind key="XF86MonBrightnessDown">
+      <action name="Execute" command="brightnessctl --min-value=1 set 10%-"/>
+    </keybind>
+
+    <!-- Emergency debug terminal if keyboard is attached -->
+    <keybind key="W-Return">
+      <action name="Execute" command="foot"/>
+    </keybind>
+  </keyboard>
+
+  <windowRules>
+    <windowRule identifier="chromium" serverDecoration="no">
+      <action name="Maximize"/>
+    </windowRule>
+    <windowRule identifier="google-chrome" serverDecoration="no">
+      <action name="Maximize"/>
+    </windowRule>
+    <windowRule identifier="com.sleepytube.Settings" serverDecoration="yes">
+      <action name="Center"/>
+    </windowRule>
+    <windowRule identifier="com.sleepytube.Installer" serverDecoration="yes">
+      <action name="Center"/>
+    </windowRule>
+  </windowRules>
+</labwc_config>

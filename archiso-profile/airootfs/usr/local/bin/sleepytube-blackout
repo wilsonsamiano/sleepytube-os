@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""SleepyTube OS Screen-Off / Blackout overlay.
+
+Dims the hardware backlight smoothly to 0 while keeping Wayland & Chromium
+audio playing uninterrupted. Wake with a double-tap anywhere, Power button
+(SIGUSR1), or Escape/Space/Return.
+"""
+
+import ctypes
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# gtk4-layer-shell must be loaded BEFORE importing GTK4 via GI
+for _lib in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):
+    try:
+        ctypes.CDLL(_lib)
+        break
+    except OSError:
+        continue
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell  # noqa: E402
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+PID_FILE = RUNTIME_DIR / "sleepytube-blackout.pid"
+SAVED_BRIGHTNESS_FILE = RUNTIME_DIR / "sleepytube-saved-brightness"
+
+
+def check_existing_and_toggle() -> bool:
+    """If blackout is already active, signal it to wake up and return True."""
+    if not PID_FILE.exists():
+        return False
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        if pid > 0 and pid != os.getpid():
+            os.kill(pid, signal.SIGUSR1)
+            return True
+    except (ValueError, ProcessLookupError, PermissionError):
+        pass
+    try:
+        PID_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False
+
+
+def get_backlight_info():
+    """Return (current_raw, max_raw) or (None, None) if no backlight exists."""
+    try:
+        out = subprocess.check_output(
+            ["brightnessctl", "-m", "info"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        if not out:
+            return None, None
+        parts = out.splitlines()[0].split(",")
+        if len(parts) >= 5:
+            return int(parts[2]), int(parts[4])
+    except (subprocess.SubprocessError, FileNotFoundError, ValueError):
+        pass
+    return None, None
+
+
+def set_brightness_raw(value: int) -> None:
+    try:
+        subprocess.run(
+            ["brightnessctl", "-q", "set", str(max(0, int(value)))],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError):
+        pass
+
+
+class BlackoutApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="com.sleepytube.Blackout")
+        self.window = None
+        self.hint_label = None
+        self.waking = False
+        self.last_tap_time = 0.0
+        self.cur_raw, self.max_raw = get_backlight_info()
+        self.restore_raw = None
+
+        if self.cur_raw is not None and self.max_raw and self.max_raw > 0:
+            min_restore = max(1, int(self.max_raw * 0.15))
+            self.restore_raw = max(self.cur_raw, min_restore)
+            try:
+                SAVED_BRIGHTNESS_FILE.write_text(str(self.restore_raw))
+            except OSError:
+                pass
+
+    def _install_css(self):
+        css = b"""
+        window.blackout-win {
+            background-color: #000000;
+        }
+        label.blackout-hint {
+            color: rgba(255, 255, 255, 0.42);
+            font-size: 20px;
+            font-weight: 500;
+            letter-spacing: 0.5px;
+        }
+        """
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def do_activate(self):
+        # Hide KeyboardPOP so it doesn't sit above the blackout overlay
+        try:
+            subprocess.Popen(
+                ["/usr/local/bin/keyboardpop", "hide"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+
+        self._install_css()
+        win = Gtk.Window(application=self)
+        win.add_css_class("blackout-win")
+        win.set_decorated(False)
+        self.window = win
+
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, "sleepytube-blackout")
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(win, edge, True)
+
+        # Hide cursor so the black screen has zero glowing pixels
+        win.set_cursor_from_name("none")
+
+        overlay = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        label = Gtk.Label(label="Screen off  •  Double-tap or press Power to wake")
+        label.add_css_class("blackout-hint")
+        self.hint_label = label
+        overlay.append(label)
+        win.set_child(overlay)
+
+        # Double-tap / double-click wake (ignores stray single touches in bed)
+        gesture = Gtk.GestureClick.new()
+        gesture.set_button(0)  # any button / touch
+        gesture.connect("pressed", self._on_pressed)
+        win.add_controller(gesture)
+
+        # Keyboard wake (Escape, Space, Return)
+        key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        win.add_controller(key_ctrl)
+
+        # Handle SIGUSR1 (Power button toggle) and SIGTERM cleanly
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._signal_wake)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self._signal_wake)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self._signal_wake)
+
+        win.present()
+
+        try:
+            PID_FILE.write_text(str(os.getpid()))
+        except OSError:
+            pass
+
+        # Hide hint text after 1.5s, then fade backlight off over ~250ms
+        GLib.timeout_add(1500, self._begin_fade_off)
+
+    def _begin_fade_off(self):
+        if self.waking:
+            return False
+        if self.hint_label is not None:
+            self.hint_label.set_visible(False)
+        if self.cur_raw is not None and self.cur_raw > 0:
+            self._fade_backlight(start=self.cur_raw, end=0, steps=6, interval_ms=40)
+        return False
+
+    def _fade_backlight(self, start: int, end: int, steps: int, interval_ms: int, on_done=None):
+        step = {"i": 0}
+
+        def _tick():
+            step["i"] += 1
+            if self.waking and end == 0:
+                return False
+            frac = min(1.0, step["i"] / float(steps))
+            val = int(round(start + (end - start) * frac))
+            set_brightness_raw(val)
+            if step["i"] >= steps:
+                if on_done:
+                    on_done()
+                return False
+            return True
+
+        GLib.timeout_add(interval_ms, _tick)
+
+    def _on_pressed(self, _gesture, _n_press, _x, _y):
+        now = time.monotonic()
+        if (now - self.last_tap_time) <= 0.7:
+            self.wake()
+        else:
+            self.last_tap_time = now
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, _state):
+        if keyval in (
+            Gdk.KEY_Escape,
+            Gdk.KEY_space,
+            Gdk.KEY_Return,
+            Gdk.KEY_KP_Enter,
+            Gdk.KEY_XF86PowerOff,
+        ):
+            self.wake()
+            return True
+        return False
+
+    def _signal_wake(self):
+        self.wake()
+        return GLib.SOURCE_REMOVE
+
+    def wake(self):
+        if self.waking:
+            return
+        self.waking = True
+        if self.restore_raw is not None:
+            set_brightness_raw(self.restore_raw)
+        try:
+            PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self.window is not None:
+            self.window.close()
+        self.quit()
+
+
+def main():
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    if check_existing_and_toggle():
+        sys.exit(0)
+    app = BlackoutApp()
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()

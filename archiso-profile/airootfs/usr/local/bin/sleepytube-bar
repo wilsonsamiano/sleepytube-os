@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""SleepyTube OS top touch control bar (GTK4 + Libadwaita + gtk4-layer-shell)."""
+
+import ctypes
+import datetime
+import os
+import subprocess
+import threading
+from pathlib import Path
+
+# gtk4-layer-shell must be loaded BEFORE importing GTK4 via GI
+for _lib in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):
+    try:
+        ctypes.CDLL(_lib)
+        break
+    except OSError:
+        continue
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Adw, Gdk, GLib, Gtk, Gtk4LayerShell  # noqa: E402
+
+IS_LIVE = Path("/run/archiso").exists()
+
+
+def run_async(cmd):
+    def _worker():
+        try:
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def toggle_osk():
+    run_async(["/usr/local/bin/keyboardpop", "toggle"])
+
+
+def read_status():
+    """Return (wifi_connected, wifi_label, battery_text, clock_text)."""
+    wifi_ok = False
+    wifi_text = "No Wi-Fi"
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        for line in out.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[0] == "yes":
+                wifi_ok = True
+                wifi_text = parts[1] if parts[1] else "Wi-Fi"
+                break
+        if not wifi_ok:
+            gen = subprocess.check_output(
+                ["nmcli", "-t", "-f", "STATE", "general"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).strip()
+            if gen == "connected":
+                wifi_ok = True
+                wifi_text = "Online"
+    except (subprocess.SubprocessError, FileNotFoundError):
+        pass
+
+    bat_text = ""
+    supply = Path("/sys/class/power_supply")
+    if supply.exists():
+        for entry in sorted(supply.glob("BAT*")):
+            cap_file = entry / "capacity"
+            status_file = entry / "status"
+            if cap_file.exists():
+                try:
+                    cap = cap_file.read_text().strip()
+                    status = status_file.read_text().strip() if status_file.exists() else ""
+                    bolt = "⚡" if status.lower() == "charging" else ""
+                    bat_text = f"{bolt}{cap}%"
+                    break
+                except OSError:
+                    pass
+
+    clock_text = datetime.datetime.now().strftime("%H:%M")
+    return wifi_ok, wifi_text, bat_text, clock_text
+
+
+class SleepyBarApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="com.sleepytube.Bar")
+        self.wifi_label = None
+        self.bat_label = None
+        self.clock_label = None
+
+    def _install_css(self):
+        css = b"""
+        window.sleepy-bar {
+            background-color: #0a0a0c;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            color: #d4d4d8;
+        }
+        button.bar-btn {
+            background-color: rgba(255, 255, 255, 0.06);
+            color: #d4d4d8;
+            border-radius: 10px;
+            border: none;
+            min-height: 34px;
+            min-width: 38px;
+            padding: 0 10px;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        button.bar-btn:hover {
+            background-color: rgba(255, 255, 255, 0.14);
+        }
+        button.bar-btn:active {
+            background-color: rgba(255, 255, 255, 0.22);
+        }
+        button.screen-off-btn {
+            background-color: rgba(99, 102, 241, 0.28);
+            color: #e0e7ff;
+            border: 1px solid rgba(129, 140, 248, 0.4);
+            padding: 0 14px;
+        }
+        button.screen-off-btn:hover {
+            background-color: rgba(99, 102, 241, 0.42);
+        }
+        button.install-btn {
+            background-color: rgba(16, 185, 129, 0.26);
+            color: #d1fae5;
+            border: 1px solid rgba(52, 211, 153, 0.42);
+            padding: 0 12px;
+        }
+        button.install-btn:hover {
+            background-color: rgba(16, 185, 129, 0.4);
+        }
+        label.status-pill {
+            color: #a1a1aa;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 0 6px;
+        }
+        label.status-clock {
+            color: #e4e4e7;
+            font-size: 14px;
+            font-weight: 700;
+            padding: 0 6px;
+        }
+        label.status-warn {
+            color: #fca5a5;
+        }
+        """
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def do_activate(self):
+        self.get_style_manager().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        self._install_css()
+
+        win = Gtk.Window(application=self)
+        win.add_css_class("sleepy-bar")
+        win.set_decorated(False)
+        win.set_default_size(-1, 46)
+
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, "sleepytube-bar")
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.TOP)
+        Gtk4LayerShell.auto_exclusive_zone_enable(win)
+        Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.LEFT, True)
+        Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.RIGHT, True)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        root.set_margin_start(8)
+        root.set_margin_end(8)
+        root.set_margin_top(5)
+        root.set_margin_bottom(5)
+
+        # Left primary controls
+        blackout_btn = Gtk.Button(label="🌙 Screen Off")
+        blackout_btn.add_css_class("bar-btn")
+        blackout_btn.add_css_class("screen-off-btn")
+        blackout_btn.connect("clicked", lambda _b: run_async(["/usr/local/bin/sleepytube-blackout"]))
+        root.append(blackout_btn)
+
+        yt_btn = Gtk.Button(label="🏠 YouTube")
+        yt_btn.add_css_class("bar-btn")
+        yt_btn.connect("clicked", self._on_youtube_home)
+        root.append(yt_btn)
+
+        osk_btn = Gtk.Button(label="⌨")
+        osk_btn.add_css_class("bar-btn")
+        osk_btn.set_tooltip_text("Toggle On-Screen Keyboard")
+        osk_btn.connect("clicked", lambda _b: toggle_osk())
+        root.append(osk_btn)
+
+        # Brightness controls
+        bri_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        bri_down = Gtk.Button(label="☀−")
+        bri_down.add_css_class("bar-btn")
+        bri_down.connect(
+            "clicked",
+            lambda _b: run_async(["brightnessctl", "-q", "--min-value=1", "set", "10%-"]),
+        )
+        bri_up = Gtk.Button(label="☀+")
+        bri_up.add_css_class("bar-btn")
+        bri_up.connect(
+            "clicked",
+            lambda _b: run_async(["brightnessctl", "-q", "set", "+10%"]),
+        )
+        bri_group.append(bri_down)
+        bri_group.append(bri_up)
+        root.append(bri_group)
+
+        # Volume controls
+        vol_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        vol_down = Gtk.Button(label="🔊−")
+        vol_down.add_css_class("bar-btn")
+        vol_down.connect(
+            "clicked",
+            lambda _b: run_async(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]),
+        )
+        vol_up = Gtk.Button(label="🔊+")
+        vol_up.add_css_class("bar-btn")
+        vol_up.connect(
+            "clicked",
+            lambda _b: run_async(
+                ["sh", "-c", "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+"]
+            ),
+        )
+        vol_group.append(vol_down)
+        vol_group.append(vol_up)
+        root.append(vol_group)
+
+        # Expanding spacer
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        root.append(spacer)
+
+        # Live USB installer button
+        if IS_LIVE:
+            install_btn = Gtk.Button(label="⬇ Install to Surface Go")
+            install_btn.add_css_class("bar-btn")
+            install_btn.add_css_class("install-btn")
+            install_btn.connect("clicked", lambda _b: run_async(["/usr/local/bin/sleepytube-installer"]))
+            root.append(install_btn)
+
+        # Right status pills
+        self.wifi_label = Gtk.Label(label="...")
+        self.wifi_label.add_css_class("status-pill")
+        root.append(self.wifi_label)
+
+        self.bat_label = Gtk.Label(label="")
+        self.bat_label.add_css_class("status-pill")
+        self.bat_label.set_visible(False)
+        root.append(self.bat_label)
+
+        self.clock_label = Gtk.Label(label=datetime.datetime.now().strftime("%H:%M"))
+        self.clock_label.add_css_class("status-clock")
+        root.append(self.clock_label)
+
+        settings_btn = Gtk.Button(label="⚙")
+        settings_btn.add_css_class("bar-btn")
+        settings_btn.set_tooltip_text("Settings")
+        settings_btn.connect("clicked", lambda _b: run_async(["/usr/local/bin/sleepytube-settings"]))
+        root.append(settings_btn)
+
+        win.set_child(root)
+        win.present()
+
+        self._refresh_status()
+        GLib.timeout_add_seconds(5, self._refresh_status)
+
+    def _on_youtube_home(self, _btn):
+        # Close settings overlay if open and ensure browser loop is running
+        run_async(["pkill", "-f", "sleepytube-settings"])
+        run_async(["/usr/local/bin/sleepytube-browser"])
+
+    def _refresh_status(self):
+        def _worker():
+            data = read_status()
+            GLib.idle_add(self._apply_status, *data)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def _apply_status(self, wifi_ok, wifi_text, bat_text, clock_text):
+        if self.wifi_label is not None:
+            if wifi_ok:
+                self.wifi_label.set_text(f"📶 {wifi_text}")
+                self.wifi_label.remove_css_class("status-warn")
+            else:
+                self.wifi_label.set_text("⚠ Offline")
+                self.wifi_label.add_css_class("status-warn")
+        if self.bat_label is not None:
+            if bat_text:
+                self.bat_label.set_text(bat_text)
+                self.bat_label.set_visible(True)
+            else:
+                self.bat_label.set_visible(False)
+        if self.clock_label is not None:
+            self.clock_label.set_text(clock_text)
+        return False
+
+
+def main():
+    app = SleepyBarApp()
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()

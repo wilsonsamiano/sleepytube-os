@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+progress() {
+    echo "PROGRESS:$1:$2"
+}
+
+if [[ "$EUID" -ne 0 ]]; then
+    echo "ERROR: Must be run as root." >&2
+    exit 1
+fi
+
+DISK="${1:-}"
+PRESERVE_DATA=0
+shift || true
+for arg in "$@"; do
+    case "$arg" in
+        --preserve-data) PRESERVE_DATA=1 ;;
+        *) echo "ERROR: Unknown argument: $arg" >&2; exit 1 ;;
+    esac
+done
+
+if [[ -z "$DISK" || ! -b "$DISK" ]]; then
+    echo "ERROR: Invalid target disk: '$DISK'" >&2
+    exit 1
+fi
+
+# Never allow overwriting the live USB backing disk
+LIVE_SRC="$(findmnt -n -o SOURCE /run/archiso/bootmnt 2>/dev/null || true)"
+if [[ -n "$LIVE_SRC" ]]; then
+    LIVE_PK="$(lsblk -no PKNAME "$LIVE_SRC" 2>/dev/null || true)"
+    LIVE_DISK="/dev/${LIVE_PK:-$(basename "$LIVE_SRC")}"
+    if [[ "$DISK" == "$LIVE_DISK" ]]; then
+        echo "ERROR: Refusing to erase the live USB disk ($DISK)!" >&2
+        exit 1
+    fi
+fi
+
+# Determine partition naming (mmcblk0p1/p2, nvme0n1p1/p2, vs sda1/sda2)
+if [[ "$DISK" =~ [0-9]$ ]]; then
+    EFI_PART="${DISK}p1"
+    ROOT_PART="${DISK}p2"
+else
+    EFI_PART="${DISK}1"
+    ROOT_PART="${DISK}2"
+fi
+
+cleanup() {
+    set +e
+    if mountpoint -q /mnt/boot; then umount /mnt/boot; fi
+    if mountpoint -q /mnt; then umount /mnt; fi
+}
+trap cleanup EXIT
+
+progress 5 "Unmounting existing partitions on $DISK..."
+while read -r mp; do
+    [[ -n "$mp" ]] && umount -f "$mp" || true
+done < <(lsblk -ln -o MOUNTPOINT "$DISK" | awk 'NF')
+
+progress 12 "Creating GPT partition table on $DISK..."
+wipefs -af "$DISK"
+parted -s "$DISK" mklabel gpt
+parted -s "$DISK" mkpart "EFI" fat32 1MiB 513MiB
+parted -s "$DISK" set 1 esp on
+parted -s "$DISK" mkpart "SleepyTubeRoot" ext4 513MiB 100%
+partprobe "$DISK" || true
+udevadm settle --timeout=10 || sleep 2
+
+progress 22 "Formatting EFI and root partitions..."
+mkfs.fat -F32 -n EFI "$EFI_PART"
+mkfs.ext4 -F -L SleepyTubeRoot "$ROOT_PART"
+
+progress 30 "Mounting target partitions..."
+mount -o noatime "$ROOT_PART" /mnt
+mkdir -p /mnt/boot
+mount "$EFI_PART" /mnt/boot
+
+progress 38 "Copying SleepyTube OS files (this takes a minute on eMMC)..."
+RSYNC_EXCLUDES=(
+    "--exclude=/dev/*"
+    "--exclude=/proc/*"
+    "--exclude=/sys/*"
+    "--exclude=/tmp/*"
+    "--exclude=/run/*"
+    "--exclude=/mnt/*"
+    "--exclude=/media/*"
+    "--exclude=/lost+found"
+    "--exclude=/etc/mkinitcpio.conf.d/archiso.conf"
+    "--exclude=/etc/systemd/system/getty@tty1.service.d/*"
+)
+if [[ "$PRESERVE_DATA" -eq 0 ]]; then
+    RSYNC_EXCLUDES+=(
+        "--exclude=/etc/NetworkManager/system-connections/*"
+        "--exclude=/home/sleepy/.config/sleepytube-chromium/*"
+    )
+fi
+
+rsync -aAXH --info=stats1 "${RSYNC_EXCLUDES[@]}" / /mnt/
+
+mkdir -p /mnt/dev /mnt/proc /mnt/sys /mnt/run /mnt/tmp /mnt/mnt
+chmod 1777 /mnt/tmp
+
+progress 70 "Installing kernel and initramfs configuration..."
+KVER="$(uname -r)"
+if [[ -f "/usr/lib/modules/${KVER}/vmlinuz" ]]; then
+    cp "/usr/lib/modules/${KVER}/vmlinuz" /mnt/boot/vmlinuz-linux-lts
+elif [[ -f "/boot/vmlinuz-linux-lts" ]]; then
+    cp /boot/vmlinuz-linux-lts /mnt/boot/vmlinuz-linux-lts
+else
+    echo "ERROR: Could not locate linux-lts kernel image!" >&2
+    exit 1
+fi
+
+if [[ -f /boot/intel-ucode.img ]]; then
+    cp /boot/intel-ucode.img /mnt/boot/intel-ucode.img
+fi
+
+cat > /mnt/etc/mkinitcpio.conf <<'EOF'
+MODULES=(i915 mmc_block sdhci_pci)
+BINARIES=()
+FILES=()
+HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole block filesystems fsck)
+COMPRESSION="zstd"
+EOF
+
+cat > /mnt/etc/mkinitcpio.d/linux-lts.preset <<'EOF'
+ALL_kver="/boot/vmlinuz-linux-lts"
+PRESETS=('default')
+default_image="/boot/initramfs-linux-lts.img"
+EOF
+
+# Remove live-only archiso hook drop-in if it existed
+rm -f /mnt/etc/mkinitcpio.conf.d/archiso.conf
+
+progress 76 "Configuring locale and fstab..."
+echo "LANG=en_US.UTF-8" > /mnt/etc/locale.conf
+
+ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART")"
+ROOT_PARTUUID="$(blkid -s PARTUUID -o value "$ROOT_PART")"
+EFI_UUID="$(blkid -s UUID -o value "$EFI_PART")"
+
+cat > /mnt/etc/fstab <<EOF
+# SleepyTube OS fstab (optimized for Surface Go 64GB eMMC)
+UUID=${ROOT_UUID}   /       ext4    defaults,noatime,commit=60   0 1
+UUID=${EFI_UUID}    /boot   vfat    defaults,umask=0077          0 2
+EOF
+
+progress 82 "Generating locales, user accounts, and initramfs..."
+arch-chroot /mnt systemd-sysusers || true
+arch-chroot /mnt locale-gen
+arch-chroot /mnt mkinitcpio -p linux-lts
+
+progress 92 "Installing systemd-boot UEFI bootloader..."
+arch-chroot /mnt bootctl install || arch-chroot /mnt bootctl install --no-variables
+
+mkdir -p /mnt/boot/loader/entries
+cat > /mnt/boot/loader/loader.conf <<'EOF'
+default sleepytube.conf
+timeout 1
+console-mode keep
+editor no
+beep off
+EOF
+
+cat > /mnt/boot/loader/entries/sleepytube.conf <<EOF
+title    SleepyTube OS
+linux    /vmlinuz-linux-lts
+initrd   /initramfs-linux-lts.img
+options  root=PARTUUID=${ROOT_PARTUUID} rw quiet loglevel=3 vt.global_cursor_default=0
+EOF
+
+if [[ "$PRESERVE_DATA" -eq 1 ]]; then
+    progress 96 "Preserving Wi-Fi and YouTube Premium login..."
+    if [[ -d /etc/NetworkManager/system-connections ]]; then
+        mkdir -p /mnt/etc/NetworkManager/system-connections
+        cp -a /etc/NetworkManager/system-connections/. /mnt/etc/NetworkManager/system-connections/ || true
+        chmod 700 /mnt/etc/NetworkManager/system-connections
+        find /mnt/etc/NetworkManager/system-connections -type f -exec chmod 600 {} +
+    fi
+    if [[ -d /home/sleepy/.config/sleepytube-chromium ]]; then
+        mkdir -p /mnt/home/sleepy/.config/sleepytube-chromium
+        cp -a /home/sleepy/.config/sleepytube-chromium/. /mnt/home/sleepy/.config/sleepytube-chromium/ || true
+    fi
+fi
+
+rm -f /mnt/home/sleepy/.config/sleepytube-chromium/SingletonLock \
+      /mnt/home/sleepy/.config/sleepytube-chromium/SingletonSocket \
+      /mnt/home/sleepy/.config/sleepytube-chromium/SingletonCookie
+chown -R 1000:1000 /mnt/home/sleepy
+
+progress 99 "Syncing writes to storage..."
+sync
+
+progress 100 "Installation complete!"

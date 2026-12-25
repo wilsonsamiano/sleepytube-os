@@ -1,0 +1,10 @@
+[terminal]
+vt = 1
+
+[initial_session]
+command = "/usr/local/bin/sleepytube-session"
+user = "sleepy"
+
+[default_session]
+command = "/usr/local/bin/sleepytube-session"
+user = "sleepy"

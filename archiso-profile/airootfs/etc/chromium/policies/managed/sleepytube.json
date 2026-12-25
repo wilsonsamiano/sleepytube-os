@@ -1,0 +1,14 @@
+{
+  "DefaultNotificationsSetting": 2,
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "TranslateEnabled": false,
+  "PromotionalTabsEnabled": false,
+  "MetricsReportingEnabled": false,
+  "BackgroundModeEnabled": false,
+  "SpellCheckServiceEnabled": false,
+  "SyncDisabled": false,
+  "BrowserSignin": 1,
+  "HardwareAccelerationModeEnabled": true
+}

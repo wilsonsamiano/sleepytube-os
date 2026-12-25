@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""SleepyTube OS touch-friendly Settings app (Wi-Fi, Audio/Display, System)."""
+
+import subprocess
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+IS_LIVE = Path("/run/archiso").exists()
+
+
+def show_osk():
+    try:
+        subprocess.Popen(
+            ["/usr/local/bin/keyboardpop", "show"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def signal_bars(sig: int) -> str:
+    if sig >= 75:
+        return "▂▄▆█"
+    if sig >= 50:
+        return "▂▄▆_"
+    if sig >= 25:
+        return "▂▄__"
+    return "▂___"
+
+
+class SettingsApp(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="com.sleepytube.Settings",
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.win = None
+        self.stack = None
+        self.wifi_status_label = None
+        self.wifi_listbox = None
+        self.wifi_connect_box = None
+        self.selected_ssid = ""
+        self.selected_ssid_label = None
+        self.password_entry = None
+        self.wifi_feedback = None
+        self.vol_scale = None
+        self.bri_scale = None
+        self.bt_listbox = None
+        self.bt_status_label = None
+        self._updating_sliders = False
+
+    def _install_css(self):
+        css = b"""
+        button.big-action {
+            min-height: 46px;
+            font-size: 15px;
+            font-weight: 600;
+            border-radius: 12px;
+        }
+        row.wifi-row {
+            min-height: 52px;
+        }
+        """
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def do_command_line(self, command_line):
+        args = command_line.get_arguments()
+        open_wifi = "--wifi" in args
+        self.activate()
+        if open_wifi and self.stack is not None:
+            self.stack.set_visible_child_name("wifi")
+        return 0
+
+    def do_activate(self):
+        if self.win is not None:
+            self.win.present()
+            return
+
+        self.get_style_manager().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        self._install_css()
+
+        win = Adw.ApplicationWindow(application=self)
+        win.set_title("SleepyTube Settings")
+        win.set_default_size(680, 520)
+        self.win = win
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        header = Adw.HeaderBar()
+
+        self.stack = Adw.ViewStack()
+        self.stack.set_vexpand(True)
+
+        switcher = Adw.ViewSwitcher()
+        switcher.set_stack(self.stack)
+        switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(switcher)
+
+        root.append(header)
+        root.append(self.stack)
+
+        self.stack.add_titled_with_icon(
+            self._build_wifi_page(), "wifi", "Wi-Fi", "network-wireless-symbolic"
+        )
+        self.stack.add_titled_with_icon(
+            self._build_audio_display_page(),
+            "av",
+            "Audio & Display",
+            "preferences-desktop-display-symbolic",
+        )
+        self.stack.add_titled_with_icon(
+            self._build_system_page(), "system", "System", "emblem-system-symbolic"
+        )
+
+        win.set_content(root)
+        win.connect("close-request", self._on_close)
+        win.present()
+
+        self._refresh_wifi()
+        self._refresh_sliders()
+        self._refresh_bluetooth(scan=False)
+
+    def _on_close(self, _win):
+        self.win = None
+        return False
+
+    # -------------------- Wi-Fi Tab --------------------
+    def _build_wifi_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+        box.set_margin_top(16)
+        box.set_margin_bottom(16)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.wifi_status_label = Gtk.Label(label="Checking Wi-Fi...")
+        self.wifi_status_label.set_halign(Gtk.Align.START)
+        self.wifi_status_label.set_hexpand(True)
+        self.wifi_status_label.add_css_class("heading")
+        top.append(self.wifi_status_label)
+
+        scan_btn = Gtk.Button(label="Scan")
+        scan_btn.add_css_class("suggested-action")
+        scan_btn.add_css_class("big-action")
+        scan_btn.connect("clicked", lambda _b: self._refresh_wifi(rescan=True))
+        top.append(scan_btn)
+        box.append(top)
+
+        self.wifi_feedback = Gtk.Label(label="")
+        self.wifi_feedback.set_halign(Gtk.Align.START)
+        self.wifi_feedback.set_visible(False)
+        box.append(self.wifi_feedback)
+
+        # Inline connect panel (hidden until user taps a network)
+        conn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        conn_box.set_visible(False)
+        self.wifi_connect_box = conn_box
+
+        self.selected_ssid_label = Gtk.Label(label="")
+        self.selected_ssid_label.set_halign(Gtk.Align.START)
+        self.selected_ssid_label.add_css_class("heading")
+        conn_box.append(self.selected_ssid_label)
+
+        entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pw = Gtk.PasswordEntry()
+        pw.set_show_peek_icon(True)
+        pw.set_hexpand(True)
+        pw.set_property("placeholder-text", "Wi-Fi Password")
+        self.password_entry = pw
+        entry_row.append(pw)
+
+        osk_btn = Gtk.Button(label="⌨ Keyboard")
+        osk_btn.add_css_class("big-action")
+        osk_btn.connect("clicked", lambda _b: (pw.grab_focus(), show_osk()))
+        entry_row.append(osk_btn)
+
+        connect_btn = Gtk.Button(label="Connect")
+        connect_btn.add_css_class("suggested-action")
+        connect_btn.add_css_class("big-action")
+        connect_btn.connect("clicked", self._on_wifi_connect_clicked)
+        entry_row.append(connect_btn)
+
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.add_css_class("big-action")
+        cancel_btn.connect("clicked", lambda _b: conn_box.set_visible(False))
+        entry_row.append(cancel_btn)
+
+        conn_box.append(entry_row)
+        box.append(conn_box)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+        lb = Gtk.ListBox()
+        lb.add_css_class("boxed-list")
+        lb.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.wifi_listbox = lb
+        scroller.set_child(lb)
+        box.append(scroller)
+
+        return box
+
+    def _refresh_wifi(self, rescan=False):
+        if self.wifi_status_label is not None:
+            self.wifi_status_label.set_text("Scanning Wi-Fi..." if rescan else "Checking Wi-Fi...")
+
+        def _worker():
+            if rescan:
+                subprocess.run(
+                    ["nmcli", "dev", "wifi", "rescan"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    check=False,
+                )
+            active_ssid = ""
+            active_ip = ""
+            networks = {}
+            try:
+                out = subprocess.check_output(
+                    ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=6,
+                )
+                for line in out.splitlines():
+                    # Unescape nmcli escaped colons if present
+                    parts = line.replace(r"\:", "\x00").split(":")
+                    if len(parts) < 4:
+                        continue
+                    active = parts[0] == "yes"
+                    ssid = parts[1].replace("\x00", ":").strip()
+                    if not ssid:
+                        continue
+                    try:
+                        sig = int(parts[2])
+                    except ValueError:
+                        sig = 0
+                    sec = parts[3].replace("\x00", ":").strip()
+                    if active:
+                        active_ssid = ssid
+                    prev = networks.get(ssid)
+                    if prev is None or sig > prev["signal"] or active:
+                        networks[ssid] = {
+                            "ssid": ssid,
+                            "signal": sig,
+                            "security": sec,
+                            "active": active,
+                        }
+            except (subprocess.SubprocessError, FileNotFoundError):
+                pass
+
+            if active_ssid:
+                try:
+                    ip_out = subprocess.check_output(
+                        ["nmcli", "-t", "-f", "IP4.ADDRESS", "dev", "show"],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                    )
+                    for line in ip_out.splitlines():
+                        val = line.split(":", 1)[1].strip() if ":" in line else ""
+                        if val and not val.startswith("127."):
+                            active_ip = val.split("/")[0]
+                            break
+                except (subprocess.SubprocessError, FileNotFoundError):
+                    pass
+
+            sorted_nets = sorted(
+                networks.values(),
+                key=lambda n: (not n["active"], -n["signal"]),
+            )
+            GLib.idle_add(self._apply_wifi_list, active_ssid, active_ip, sorted_nets)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_wifi_list(self, active_ssid, active_ip, networks):
+        if self.wifi_status_label is None or self.wifi_listbox is None:
+            return False
+        if active_ssid:
+            ip_suffix = f"  ({active_ip})" if active_ip else ""
+            self.wifi_status_label.set_text(f"Connected: {active_ssid}{ip_suffix}")
+        else:
+            self.wifi_status_label.set_text("Not connected to Wi-Fi")
+
+        while (child := self.wifi_listbox.get_first_child()) is not None:
+            self.wifi_listbox.remove(child)
+
+        if not networks:
+            empty = Adw.ActionRow(title="No Wi-Fi networks found")
+            empty.set_subtitle("Make sure Wi-Fi is available, or tap Scan.")
+            self.wifi_listbox.append(empty)
+            return False
+
+        for net in networks:
+            row = Adw.ActionRow()
+            row.add_css_class("wifi-row")
+            prefix = "✓ " if net["active"] else ""
+            row.set_title(f"{prefix}{net['ssid']}")
+            lock = "🔒 " if net["security"] and net["security"] != "--" else "Open  "
+            row.set_subtitle(f"{lock}{signal_bars(net['signal'])}  ({net['signal']}%)")
+            row.set_activatable(True)
+
+            btn_label = "Connected" if net["active"] else "Select"
+            btn = Gtk.Button(label=btn_label)
+            btn.set_valign(Gtk.Align.CENTER)
+            if net["active"]:
+                btn.set_sensitive(False)
+            btn.connect("clicked", lambda _b, n=net: self._select_wifi(n))
+            row.add_suffix(btn)
+            row.connect("activated", lambda _r, n=net: self._select_wifi(n))
+            self.wifi_listbox.append(row)
+        return False
+
+    def _select_wifi(self, net):
+        if net["active"]:
+            return
+        self.selected_ssid = net["ssid"]
+        if not net["security"] or net["security"] == "--":
+            self._connect_wifi(net["ssid"], "")
+            return
+        self.selected_ssid_label.set_text(f"Connect to {net['ssid']}")
+        self.password_entry.set_text("")
+        self.wifi_connect_box.set_visible(True)
+        self.password_entry.grab_focus()
+        show_osk()
+
+    def _on_wifi_connect_clicked(self, _btn):
+        self._connect_wifi(self.selected_ssid, self.password_entry.get_text())
+
+    def _connect_wifi(self, ssid, password):
+        self.wifi_feedback.set_text(f"Connecting to {ssid}...")
+        self.wifi_feedback.set_visible(True)
+        self.wifi_connect_box.set_visible(False)
+
+        def _worker():
+            cmd = ["nmcli", "dev", "wifi", "connect", ssid]
+            if password:
+                cmd += ["password", password]
+            res = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=25, check=False
+            )
+            ok = res.returncode == 0
+            msg = (
+                f"Connected to {ssid}!"
+                if ok
+                else f"Failed: {(res.stderr or res.stdout).strip()[:120]}"
+            )
+            GLib.idle_add(self._wifi_connect_done, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _wifi_connect_done(self, ok, msg):
+        if self.wifi_feedback is not None:
+            self.wifi_feedback.set_text(msg)
+            self.wifi_feedback.set_visible(True)
+        if ok:
+            self._refresh_wifi(rescan=False)
+        return False
+
+    # -------------------- Audio & Display Tab --------------------
+    def _build_audio_display_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+
+        # Volume
+        vol_group = Adw.PreferencesGroup(title="Audio Output")
+        vol_row = Adw.ActionRow(title="Speaker / Headphone Volume")
+        vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        vol_scale.set_size_request(260, -1)
+        vol_scale.set_draw_value(True)
+        vol_scale.connect("value-changed", self._on_volume_changed)
+        self.vol_scale = vol_scale
+        vol_row.add_suffix(vol_scale)
+
+        mute_btn = Gtk.Button(label="Mute")
+        mute_btn.set_valign(Gtk.Align.CENTER)
+        mute_btn.connect(
+            "clicked",
+            lambda _b: subprocess.Popen(
+                ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+        )
+        vol_row.add_suffix(mute_btn)
+        vol_group.add(vol_row)
+        box.append(vol_group)
+
+        # Brightness
+        bri_group = Adw.PreferencesGroup(title="Display")
+        bri_row = Adw.ActionRow(title="Screen Brightness")
+        bri_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1, 100, 1)
+        bri_scale.set_size_request(260, -1)
+        bri_scale.set_draw_value(True)
+        bri_scale.connect("value-changed", self._on_brightness_changed)
+        self.bri_scale = bri_scale
+        bri_row.add_suffix(bri_scale)
+        bri_group.add(bri_row)
+        box.append(bri_group)
+
+        # Bluetooth
+        bt_group = Adw.PreferencesGroup(title="Bluetooth Speakers")
+        bt_scan_btn = Gtk.Button(label="Scan Bluetooth")
+        bt_scan_btn.set_valign(Gtk.Align.CENTER)
+        bt_scan_btn.connect("clicked", lambda _b: self._refresh_bluetooth(scan=True))
+        bt_group.set_header_suffix(bt_scan_btn)
+        self.bt_status_label = Gtk.Label(label="Tap Scan Bluetooth to find paired or nearby speakers.")
+        self.bt_status_label.set_halign(Gtk.Align.START)
+        self.bt_status_label.add_css_class("dim-label")
+        bt_group.add(self.bt_status_label)
+        box.append(bt_group)
+
+        bt_scroll = Gtk.ScrolledWindow()
+        bt_scroll.set_vexpand(True)
+        bt_lb = Gtk.ListBox()
+        bt_lb.add_css_class("boxed-list")
+        bt_lb.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.bt_listbox = bt_lb
+        bt_scroll.set_child(bt_lb)
+        box.append(bt_scroll)
+
+        return box
+
+    def _refresh_sliders(self):
+        def _worker():
+            vol = None
+            bri = None
+            try:
+                out = subprocess.check_output(
+                    ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                ).strip()
+                parts = out.split()
+                if len(parts) >= 2:
+                    vol = int(round(float(parts[1]) * 100))
+            except (subprocess.SubprocessError, ValueError, FileNotFoundError):
+                pass
+            try:
+                out = subprocess.check_output(
+                    ["brightnessctl", "-m", "info"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                ).strip()
+                if out:
+                    parts = out.splitlines()[0].split(",")
+                    if len(parts) >= 4:
+                        bri = int(parts[3].replace("%", ""))
+            except (subprocess.SubprocessError, ValueError, FileNotFoundError):
+                pass
+            GLib.idle_add(self._apply_sliders, vol, bri)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_sliders(self, vol, bri):
+        self._updating_sliders = True
+        if vol is not None and self.vol_scale is not None:
+            self.vol_scale.set_value(max(0, min(100, vol)))
+        if self.bri_scale is not None:
+            if bri is not None:
+                self.bri_scale.set_sensitive(True)
+                self.bri_scale.set_value(max(1, min(100, bri)))
+            else:
+                self.bri_scale.set_sensitive(False)
+        self._updating_sliders = False
+        return False
+
+    def _on_volume_changed(self, scale):
+        if self._updating_sliders:
+            return
+        pct = int(round(scale.get_value()))
+        subprocess.Popen(
+            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _on_brightness_changed(self, scale):
+        if self._updating_sliders:
+            return
+        pct = max(1, int(round(scale.get_value())))
+        subprocess.Popen(
+            ["brightnessctl", "-q", "set", f"{pct}%"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _refresh_bluetooth(self, scan=False):
+        if self.bt_status_label is not None:
+            self.bt_status_label.set_text("Scanning Bluetooth..." if scan else "Bluetooth devices")
+
+        def _worker():
+            subprocess.run(
+                ["bluetoothctl", "power", "on"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            if scan:
+                subprocess.run(
+                    ["bluetoothctl", "--timeout", "5", "scan", "on"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    check=False,
+                )
+            devices = []
+            try:
+                out = subprocess.check_output(
+                    ["bluetoothctl", "devices"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=4,
+                )
+                for line in out.splitlines():
+                    parts = line.split(None, 2)
+                    if len(parts) == 3 and parts[0] == "Device":
+                        mac, name = parts[1], parts[2]
+                        info = subprocess.run(
+                            ["bluetoothctl", "info", mac],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                            check=False,
+                        ).stdout
+                        connected = "Connected: yes" in info
+                        devices.append({"mac": mac, "name": name, "connected": connected})
+            except (subprocess.SubprocessError, FileNotFoundError):
+                pass
+            GLib.idle_add(self._apply_bluetooth, devices)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_bluetooth(self, devices):
+        if self.bt_listbox is None or self.bt_status_label is None:
+            return False
+        self.bt_status_label.set_text(f"Found {len(devices)} device(s)")
+        while (child := self.bt_listbox.get_first_child()) is not None:
+            self.bt_listbox.remove(child)
+        if not devices:
+            self.bt_listbox.append(Adw.ActionRow(title="No Bluetooth devices found"))
+            return False
+        for dev in devices:
+            row = Adw.ActionRow(title=dev["name"], subtitle=dev["mac"])
+            btn = Gtk.Button(label="Disconnect" if dev["connected"] else "Connect")
+            btn.set_valign(Gtk.Align.CENTER)
+            if not dev["connected"]:
+                btn.add_css_class("suggested-action")
+            btn.connect("clicked", lambda _b, d=dev: self._toggle_bt(d))
+            row.add_suffix(btn)
+            self.bt_listbox.append(row)
+        return False
+
+    def _toggle_bt(self, dev):
+        mac = dev["mac"]
+        action = "disconnect" if dev["connected"] else "connect"
+        self.bt_status_label.set_text(f"{action.title()}ing {dev['name']}...")
+
+        def _worker():
+            if action == "connect":
+                subprocess.run(
+                    ["bluetoothctl", "pair", mac],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+                subprocess.run(
+                    ["bluetoothctl", "trust", mac],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            subprocess.run(
+                ["bluetoothctl", action, mac],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            GLib.idle_add(self._refresh_bluetooth, False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # -------------------- System Tab --------------------
+    def _build_system_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_start(22)
+        box.set_margin_end(22)
+        box.set_margin_top(22)
+        box.set_margin_bottom(22)
+
+        restart_yt = Gtk.Button(label="Restart YouTube")
+        restart_yt.add_css_class("big-action")
+        restart_yt.connect(
+            "clicked",
+            lambda _b: subprocess.Popen(
+                ["pkill", "-x", "chromium"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+        )
+        box.append(restart_yt)
+
+        if IS_LIVE:
+            install_btn = Gtk.Button(label="Install SleepyTube OS to Surface Go (64GB eMMC)")
+            install_btn.add_css_class("suggested-action")
+            install_btn.add_css_class("big-action")
+            install_btn.connect(
+                "clicked",
+                lambda _b: subprocess.Popen(
+                    ["/usr/local/bin/sleepytube-installer"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                ),
+            )
+            box.append(install_btn)
+
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        box.append(spacer)
+
+        reboot_btn = Gtk.Button(label="Reboot")
+        reboot_btn.add_css_class("big-action")
+        reboot_btn.connect(
+            "clicked",
+            lambda _b: self._confirm_power("Reboot SleepyTube OS?", ["sudo", "systemctl", "reboot"]),
+        )
+        box.append(reboot_btn)
+
+        poweroff_btn = Gtk.Button(label="Power Off")
+        poweroff_btn.add_css_class("destructive-action")
+        poweroff_btn.add_css_class("big-action")
+        poweroff_btn.connect(
+            "clicked",
+            lambda _b: self._confirm_power("Power off the Surface Go?", ["sudo", "systemctl", "poweroff"]),
+        )
+        box.append(poweroff_btn)
+
+        return box
+
+    def _confirm_power(self, heading, cmd):
+        dlg = Adw.MessageDialog(transient_for=self.win, heading=heading)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("confirm", "Confirm")
+        dlg.set_response_appearance("confirm", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def _on_resp(_d, resp):
+            if resp == "confirm":
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        dlg.connect("response", _on_resp)
+        dlg.present()
+
+
+def main():
+    app = SettingsApp()
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()

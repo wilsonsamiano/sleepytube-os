@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# SleepyTube OS labwc autostart
+
+# Pure black background (OLED/bedroom friendly)
+swaybg -c '#000000' >/dev/null 2>&1 &
+
+# Scale 1st Gen Surface Go 10" 1800x1200 panel (eDP-1) to 1.5x for touch comfort.
+# Leaves QEMU Virtual-1 or external monitors at 1.0x.
+(
+    sleep 0.5
+    if command -v wlr-randr >/dev/null 2>&1; then
+        if wlr-randr | grep -q '^eDP-1 '; then
+            wlr-randr --output eDP-1 --scale 1.5
+        fi
+    fi
+) >/dev/null 2>&1 &
+
+# Set sane bedroom starting volume (55%, unmuted) once PipeWire is ready
+(
+    for _ in $(seq 1 15); do
+        if wpctl get-volume @DEFAULT_AUDIO_SINK@ >/dev/null 2>&1; then
+            wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
+            wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.55
+            break
+        fi
+        sleep 0.5
+    done
+) >/dev/null 2>&1 &
+
+# Start KeyboardPOP hidden so it auto-pops on tapped text fields
+/usr/local/bin/keyboardpop hide >/dev/null 2>&1 &
+
+# Top touch control bar
+/usr/local/bin/sleepytube-bar >/dev/null 2>&1 &
+
+# YouTube appliance browser wrapper
+/usr/local/bin/sleepytube-browser >/dev/null 2>&1 &
+
+# On first boot without network, open Wi-Fi settings automatically
+(
+    sleep 3
+    if command -v nmcli >/dev/null 2>&1; then
+        state="$(nmcli -t -f STATE general 2>/dev/null || true)"
+        if [[ "$state" != "connected" ]]; then
+            /usr/local/bin/sleepytube-settings --wifi
+        fi
+    fi
+) >/dev/null 2>&1 &

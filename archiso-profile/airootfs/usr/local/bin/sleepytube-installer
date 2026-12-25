@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""SleepyTube OS graphical eMMC installer (GTK4 + Libadwaita)."""
+
+import json
+import subprocess
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+
+
+def find_live_usb_disk() -> str:
+    """Return kernel disk name (e.g. 'sda') backing /run/archiso/bootmnt, or ''."""
+    try:
+        src = subprocess.check_output(
+            ["findmnt", "-n", "-o", "SOURCE", "/run/archiso/bootmnt"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).strip()
+        if not src.startswith("/dev/"):
+            return ""
+        pk = subprocess.check_output(
+            ["lsblk", "-no", "PKNAME", src],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).strip()
+        if pk:
+            return pk
+        return Path(src).name
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return ""
+
+
+def detect_target_disks():
+    """Return list of candidate internal disk dicts."""
+    live_disk = find_live_usb_disk()
+    disks = []
+    try:
+        out = subprocess.check_output(
+            ["lsblk", "-J", "-b", "-d", "-o", "NAME,SIZE,MODEL,TRAN,RM,TYPE"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+        data = json.loads(out)
+        for dev in data.get("blockdevices", []):
+            name = dev.get("name", "")
+            if dev.get("type") != "disk":
+                continue
+            if name == live_disk:
+                continue
+            if name.startswith(("loop", "zram", "sr", "ram")):
+                continue
+            size_bytes = int(dev.get("size") or 0)
+            if size_bytes < 8 * 1024 * 1024 * 1024:
+                continue
+            size_gb = size_bytes / (1024 ** 3)
+            disks.append(
+                {
+                    "path": f"/dev/{name}",
+                    "name": name,
+                    "size_gb": size_gb,
+                    "size_label": f"{size_gb:.1f} GB",
+                    "model": (dev.get("model") or "Internal Storage").strip(),
+                    "tran": (dev.get("tran") or "").strip(),
+                    "rm": bool(dev.get("rm")),
+                }
+            )
+    except (subprocess.SubprocessError, ValueError, FileNotFoundError):
+        pass
+
+    # Prefer Surface Go 64GB eMMC (mmcblk0), then non-removable largest disk
+    disks.sort(key=lambda d: (d["name"] != "mmcblk0", d["rm"], -d["size_gb"]))
+    return disks
+
+
+class InstallerApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="com.sleepytube.Installer")
+        self.win = None
+        self.stack = None
+        self.disks = []
+        self.selected_disk = None
+        self.disk_dropdown = None
+        self.warning_label = None
+        self.preserve_check = None
+        self.progress_bar = None
+        self.status_label = None
+        self.log_buffer = None
+        self.log_view = None
+        self.done_label = None
+
+    def _install_css(self):
+        css = b"""
+        .warn-card {
+            background-color: rgba(239, 68, 68, 0.14);
+            border: 1px solid rgba(248, 113, 113, 0.45);
+            border-radius: 12px;
+            padding: 14px;
+        }
+        button.big-action {
+            min-height: 48px;
+            font-size: 16px;
+            font-weight: 700;
+            border-radius: 12px;
+        }
+        """
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def do_activate(self):
+        self.get_style_manager().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        self._install_css()
+
+        win = Adw.ApplicationWindow(application=self)
+        win.set_title("Install SleepyTube OS")
+        win.set_default_size(680, 500)
+        self.win = win
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle(title="Install SleepyTube OS", subtitle="Surface Go 64GB eMMC"))
+        root.append(header)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT)
+        self.stack.set_vexpand(True)
+        self.stack.add_named(self._build_select_page(), "select")
+        self.stack.add_named(self._build_progress_page(), "progress")
+        self.stack.add_named(self._build_done_page(), "done")
+        root.append(self.stack)
+
+        win.set_content(root)
+        win.present()
+
+    def _build_select_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_start(24)
+        box.set_margin_end(24)
+        box.set_margin_top(20)
+        box.set_margin_bottom(20)
+
+        intro = Gtk.Label(
+            label="Install SleepyTube OS permanently to your Surface Go internal storage so you can remove the USB drive."
+        )
+        intro.set_wrap(True)
+        intro.set_xalign(0)
+        box.append(intro)
+
+        self.disks = detect_target_disks()
+        labels = [
+            f"{d['path']}  —  {d['size_label']}  ({d['model']})" for d in self.disks
+        ] or ["No suitable internal disk found"]
+
+        disk_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lbl = Gtk.Label(label="Target Storage Drive")
+        lbl.set_xalign(0)
+        lbl.add_css_class("heading")
+        disk_row.append(lbl)
+
+        self.disk_dropdown = Gtk.DropDown.new_from_strings(labels)
+        self.disk_dropdown.connect("notify::selected", self._on_disk_changed)
+        disk_row.append(self.disk_dropdown)
+        box.append(disk_row)
+
+        warn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        warn_box.add_css_class("warn-card")
+        warn_title = Gtk.Label(label="⚠  Warning: All existing data will be erased")
+        warn_title.set_xalign(0)
+        warn_title.add_css_class("heading")
+        warn_box.append(warn_title)
+        self.warning_label = Gtk.Label(label="")
+        self.warning_label.set_wrap(True)
+        self.warning_label.set_xalign(0)
+        warn_box.append(self.warning_label)
+        box.append(warn_box)
+
+        self.preserve_check = Gtk.CheckButton(
+            label="Keep my Wi-Fi & YouTube Premium login"
+        )
+        self.preserve_check.set_active(True)
+        box.append(self.preserve_check)
+
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        box.append(spacer)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.add_css_class("big-action")
+        cancel_btn.connect("clicked", lambda _b: self.quit())
+        btn_row.append(cancel_btn)
+
+        install_btn = Gtk.Button(label="Erase Disk & Install SleepyTube OS")
+        install_btn.add_css_class("destructive-action")
+        install_btn.add_css_class("big-action")
+        install_btn.set_hexpand(True)
+        install_btn.set_sensitive(bool(self.disks))
+        install_btn.connect("clicked", self._on_install_clicked)
+        btn_row.append(install_btn)
+        box.append(btn_row)
+
+        self._on_disk_changed(self.disk_dropdown, None)
+        return box
+
+    def _on_disk_changed(self, dropdown, _pspec):
+        idx = dropdown.get_selected()
+        if 0 <= idx < len(self.disks):
+            d = self.disks[idx]
+            self.selected_disk = d
+            self.warning_label.set_text(
+                f"Everything on {d['path']} ({d['model']}, {d['size_label']}) — including Windows — will be permanently deleted."
+            )
+        else:
+            self.selected_disk = None
+            self.warning_label.set_text("Unplug or check your internal storage and reopen the installer.")
+
+    def _build_progress_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_start(24)
+        box.set_margin_end(24)
+        box.set_margin_top(20)
+        box.set_margin_bottom(20)
+
+        self.status_label = Gtk.Label(label="Preparing installation...")
+        self.status_label.set_xalign(0)
+        self.status_label.add_css_class("title-3")
+        box.append(self.status_label)
+
+        self.progress_bar = Gtk.ProgressBar()
+        self.progress_bar.set_show_text(True)
+        box.append(self.progress_bar)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.log_view = tv
+        self.log_buffer = tv.get_buffer()
+        scroller.set_child(tv)
+        box.append(scroller)
+        return box
+
+    def _build_done_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_margin_start(32)
+        box.set_margin_end(32)
+
+        title = Gtk.Label(label="Installation Complete!")
+        title.add_css_class("title-1")
+        box.append(title)
+
+        self.done_label = Gtk.Label(
+            label="SleepyTube OS has been installed.\nYou can now reboot and unplug your USB drive."
+        )
+        self.done_label.set_justify(Gtk.Justification.CENTER)
+        box.append(self.done_label)
+
+        reboot_btn = Gtk.Button(label="Reboot Now (Remove USB)")
+        reboot_btn.add_css_class("suggested-action")
+        reboot_btn.add_css_class("big-action")
+        reboot_btn.connect(
+            "clicked",
+            lambda _b: subprocess.Popen(
+                ["sudo", "systemctl", "reboot"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+        )
+        box.append(reboot_btn)
+        return box
+
+    def _on_install_clicked(self, _btn):
+        if not self.selected_disk:
+            return
+        d = self.selected_disk
+        dlg = Adw.MessageDialog(
+            transient_for=self.win,
+            heading=f"Erase {d['path']}?",
+            body=f"This permanently wipes {d['model']} ({d['size_label']}) and installs SleepyTube OS.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("erase", "Erase & Install")
+        dlg.set_response_appearance("erase", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def _on_resp(_d, resp):
+            if resp == "erase":
+                self._start_install(d["path"], self.preserve_check.get_active())
+
+        dlg.connect("response", _on_resp)
+        dlg.present()
+
+    def _append_log(self, line: str):
+        if line.startswith("PROGRESS:"):
+            parts = line.split(":", 2)
+            if len(parts) == 3:
+                try:
+                    pct = max(0, min(100, int(parts[1])))
+                    self.progress_bar.set_fraction(pct / 100.0)
+                    self.progress_bar.set_text(f"{pct}%")
+                except ValueError:
+                    pass
+                self.status_label.set_text(parts[2].strip())
+        end = self.log_buffer.get_end_iter()
+        self.log_buffer.insert(end, line + "\n")
+        mark = self.log_buffer.create_mark(None, self.log_buffer.get_end_iter(), False)
+        self.log_view.scroll_mark_onscreen(mark)
+        return False
+
+    def _finish_install(self, rc: int):
+        if rc == 0:
+            self.progress_bar.set_fraction(1.0)
+            self.progress_bar.set_text("100%")
+            self.stack.set_visible_child_name("done")
+        else:
+            self.status_label.set_text(f"Installation failed (exit code {rc}). Check log below.")
+        return False
+
+    def _start_install(self, disk_path: str, preserve_data: bool):
+        self.stack.set_visible_child_name("progress")
+        cmd = ["sudo", "/usr/local/sbin/sleepytube-install-backend", disk_path]
+        if preserve_data:
+            cmd.append("--preserve-data")
+
+        def _worker():
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                for line in proc.stdout:
+                    GLib.idle_add(self._append_log, line.rstrip("\n"))
+                rc = proc.wait()
+            except OSError as exc:
+                GLib.idle_add(self._append_log, f"ERROR: {exc}")
+                rc = 1
+            GLib.idle_add(self._finish_install, rc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+def main():
+    app = InstallerApp()
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()
