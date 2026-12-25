@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """SleepyTube OS touch-friendly Settings app (Wi-Fi, Audio/Display, System)."""
 
+import datetime
 import json
 import os
 import pty
 import re
 import select
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -21,6 +23,24 @@ IS_LIVE = Path("/run/archiso").exists()
 VERSION_FILE = Path("/etc/sleepytube-version")
 UPDATE_CONF_FILE = Path("/etc/sleepytube-update.conf")
 UPDATE_STATUS_FILE = Path("/var/lib/sleepytube/update-status.json")
+CLOCK_CONF_FILE = Path.home() / ".config/sleepytube-clock.conf"
+PRESET_TIMEZONES = [
+    "America/Los_Angeles",
+    "America/Denver",
+    "America/Phoenix",
+    "America/Chicago",
+    "America/New_York",
+    "America/Anchorage",
+    "Pacific/Honolulu",
+    "America/Toronto",
+    "America/Vancouver",
+    "UTC",
+    "Europe/London",
+    "Europe/Berlin",
+    "Asia/Manila",
+    "Asia/Tokyo",
+    "Australia/Sydney",
+]
 
 
 def show_osk():
@@ -214,6 +234,13 @@ class SettingsApp(Adw.Application):
         self.ag_status_label = None
         self._ag_busy = False
         self._ag_switch_updating = False
+        self.dt_now_row = None
+        self.dt_tz_dropdown = None
+        self.dt_12h_switch = None
+        self.dt_status_label = None
+        self._dt_tz_list = list(PRESET_TIMEZONES)
+        self._updating_dt_ui = False
+        self._dt_busy = False
 
     def _install_css(self):
         css = b"""
@@ -399,7 +426,7 @@ class SettingsApp(Adw.Application):
             networks = {}
             try:
                 out = subprocess.check_output(
-                    ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"],
+                    ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"],
                     text=True,
                     stderr=subprocess.DEVNULL,
                     timeout=6,
@@ -430,6 +457,27 @@ class SettingsApp(Adw.Application):
                         }
             except (subprocess.SubprocessError, FileNotFoundError):
                 pass
+
+            if not active_ssid:
+                try:
+                    dev_out = subprocess.check_output(
+                        ["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                    )
+                    for line in dev_out.splitlines():
+                        parts = line.replace(r"\:", "\x00").split(":")
+                        if len(parts) < 3:
+                            continue
+                        dev_type = parts[0].replace("\x00", ":").strip().lower()
+                        state = parts[1].replace("\x00", ":").strip().lower()
+                        conn = parts[2].replace("\x00", ":").strip()
+                        if dev_type == "wifi" and (state == "connected" or state.startswith("connected")) and conn:
+                            active_ssid = conn
+                            break
+                except (subprocess.SubprocessError, FileNotFoundError):
+                    pass
 
             if active_ssid:
                 try:
@@ -1019,6 +1067,64 @@ class SettingsApp(Adw.Application):
         box.set_margin_top(18)
         box.set_margin_bottom(18)
 
+        # Date & Time card
+        dt_group = Adw.PreferencesGroup(title="Date & Time")
+        dt_now_row = Adw.ActionRow(title="Current Time", subtitle="Checking...")
+        self.dt_now_row = dt_now_row
+        dt_group.add(dt_now_row)
+
+        tz_row = Adw.ActionRow(title="Timezone")
+        cur_tz = self._read_system_timezone()
+        self._dt_tz_list = list(PRESET_TIMEZONES)
+        if cur_tz and cur_tz not in self._dt_tz_list:
+            self._dt_tz_list.insert(0, cur_tz)
+        tz_dd = Gtk.DropDown.new_from_strings(self._dt_tz_list)
+        tz_dd.set_valign(Gtk.Align.CENTER)
+        if cur_tz in self._dt_tz_list:
+            self._updating_dt_ui = True
+            tz_dd.set_selected(self._dt_tz_list.index(cur_tz))
+            self._updating_dt_ui = False
+        tz_dd.connect("notify::selected", self._on_tz_changed)
+        self.dt_tz_dropdown = tz_dd
+        tz_row.add_suffix(tz_dd)
+        dt_group.add(tz_row)
+
+        fmt_row = Adw.ActionRow(title="12-Hour Clock (AM/PM)")
+        fmt_sw = Gtk.Switch()
+        fmt_sw.set_valign(Gtk.Align.CENTER)
+        self._updating_dt_ui = True
+        fmt_sw.set_active(self._read_clock_is_12h())
+        self._updating_dt_ui = False
+        fmt_sw.connect("notify::active", self._on_clock_format_toggled)
+        self.dt_12h_switch = fmt_sw
+        fmt_row.add_suffix(fmt_sw)
+        dt_group.add(fmt_row)
+        box.append(dt_group)
+
+        dt_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        auto_tz_btn = Gtk.Button(label="Auto-Detect Timezone")
+        auto_tz_btn.add_css_class("big-action")
+        auto_tz_btn.set_hexpand(True)
+        auto_tz_btn.connect("clicked", lambda _b: self._run_timesync_action("auto-tz"))
+        dt_btns.append(auto_tz_btn)
+
+        sync_time_btn = Gtk.Button(label="Sync Time Now")
+        sync_time_btn.add_css_class("suggested-action")
+        sync_time_btn.add_css_class("big-action")
+        sync_time_btn.set_hexpand(True)
+        sync_time_btn.connect("clicked", lambda _b: self._run_timesync_action("sync"))
+        dt_btns.append(sync_time_btn)
+        box.append(dt_btns)
+
+        self.dt_status_label = Gtk.Label(label="")
+        self.dt_status_label.set_xalign(0)
+        self.dt_status_label.set_wrap(True)
+        self.dt_status_label.set_visible(False)
+        box.append(self.dt_status_label)
+
+        self._refresh_datetime_ui()
+        GLib.timeout_add_seconds(5, self._refresh_datetime_ui)
+
         # Software Updates card
         upd_group = Adw.PreferencesGroup(title="Software Updates")
 
@@ -1142,6 +1248,108 @@ class SettingsApp(Adw.Application):
         scroller.set_child(box)
         self._load_update_status_ui()
         return scroller
+
+    def _read_system_timezone(self) -> str:
+        try:
+            res = subprocess.run(
+                ["timedatectl", "show", "-p", "Timezone", "--value"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            tz = res.stdout.strip()
+            if tz:
+                return tz
+        except (subprocess.SubprocessError, FileNotFoundError):
+            pass
+        try:
+            zone_root = Path("/usr/share/zoneinfo").resolve()
+            return str(Path("/etc/localtime").resolve().relative_to(zone_root))
+        except (OSError, ValueError):
+            return "UTC"
+
+    def _read_clock_is_12h(self) -> bool:
+        if CLOCK_CONF_FILE.exists():
+            try:
+                for line in CLOCK_CONF_FILE.read_text(errors="replace").splitlines():
+                    if line.strip().upper() == "FORMAT=12H":
+                        return True
+            except OSError:
+                pass
+        return False
+
+    def _refresh_datetime_ui(self):
+        if self.win is None or self.dt_now_row is None:
+            return False
+        time.tzset()
+        now = datetime.datetime.now()
+        fmt = "%a %Y-%m-%d  %I:%M %p %Z" if self._read_clock_is_12h() else "%a %Y-%m-%d  %H:%M %Z"
+        cur_tz = self._read_system_timezone()
+        self.dt_now_row.set_subtitle(f"{now.strftime(fmt)}  ({cur_tz})")
+        if self.dt_tz_dropdown is not None and not self._dt_busy:
+            if cur_tz in self._dt_tz_list:
+                idx = self._dt_tz_list.index(cur_tz)
+                if self.dt_tz_dropdown.get_selected() != idx:
+                    self._updating_dt_ui = True
+                    self.dt_tz_dropdown.set_selected(idx)
+                    self._updating_dt_ui = False
+        return True
+
+    def _on_clock_format_toggled(self, switch, _pspec):
+        if self._updating_dt_ui:
+            return
+        fmt = "12h" if switch.get_active() else "24h"
+        try:
+            CLOCK_CONF_FILE.parent.mkdir(parents=True, exist_ok=True)
+            CLOCK_CONF_FILE.write_text(f"FORMAT={fmt}\n")
+        except OSError as exc:
+            if self.dt_status_label is not None:
+                self.dt_status_label.set_text(f"Could not save clock format: {exc}")
+                self.dt_status_label.set_visible(True)
+        self._refresh_datetime_ui()
+
+    def _on_tz_changed(self, dropdown, _pspec):
+        if self._updating_dt_ui or self._dt_busy:
+            return
+        idx = dropdown.get_selected()
+        if idx < 0 or idx >= len(self._dt_tz_list):
+            return
+        tz = self._dt_tz_list[idx]
+        self._run_timesync_action("set-tz", tz)
+
+    def _run_timesync_action(self, action: str, arg: str = ""):
+        if self._dt_busy:
+            return
+        self._dt_busy = True
+        if self.dt_status_label is not None:
+            label_map = {
+                "sync": "Syncing time via NTP / HTTP...",
+                "auto-tz": "Detecting timezone...",
+                "set-tz": f"Setting timezone to {arg}...",
+            }
+            self.dt_status_label.set_text(label_map.get(action, "Updating time..."))
+            self.dt_status_label.set_visible(True)
+
+        def _worker():
+            cmd = ["sudo", "/usr/local/sbin/sleepytube-timesync", action]
+            if arg:
+                cmd.append(arg)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+            msg = (res.stdout or res.stderr or "").strip()
+            if not msg:
+                msg = "Done!" if res.returncode == 0 else f"Failed (exit {res.returncode})"
+            GLib.idle_add(self._finish_timesync_action, msg.splitlines()[-1])
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_timesync_action(self, msg: str):
+        self._dt_busy = False
+        if self.dt_status_label is not None:
+            self.dt_status_label.set_text(msg)
+            self.dt_status_label.set_visible(True)
+        self._refresh_datetime_ui()
+        return False
 
     def _read_update_channel(self) -> str:
         if UPDATE_CONF_FILE.exists():
@@ -1729,7 +1937,7 @@ class SettingsApp(Adw.Application):
 
 def main():
     app = SettingsApp()
-    app.run(None)
+    app.run(sys.argv)
 
 
 if __name__ == "__main__":

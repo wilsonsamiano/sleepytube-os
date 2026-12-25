@@ -37,6 +37,20 @@ def find_live_usb_disk() -> str:
         return ""
 
 
+def detect_existing_sleepytube(disk_path: str) -> bool:
+    """Return True if disk contains a partition labeled SleepyTubeRoot."""
+    try:
+        out = subprocess.check_output(
+            ["lsblk", "-ln", "-o", "LABEL", disk_path],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return any(line.strip() == "SleepyTubeRoot" for line in out.splitlines())
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return False
+
+
 def detect_target_disks():
     """Return list of candidate internal disk dicts."""
     live_disk = find_live_usb_disk()
@@ -90,6 +104,7 @@ class InstallerApp(Adw.Application):
         self.disk_dropdown = None
         self.warning_label = None
         self.preserve_check = None
+        self.upgrade_btn = None
         self.progress_bar = None
         self.status_label = None
         self.log_buffer = None
@@ -196,6 +211,14 @@ class InstallerApp(Adw.Application):
         spacer.set_vexpand(True)
         box.append(spacer)
 
+        upgrade_btn = Gtk.Button(label="Upgrade Existing Install (Offline — Keep Data)")
+        upgrade_btn.add_css_class("suggested-action")
+        upgrade_btn.add_css_class("big-action")
+        upgrade_btn.set_visible(False)
+        upgrade_btn.connect("clicked", self._on_upgrade_clicked)
+        self.upgrade_btn = upgrade_btn
+        box.append(upgrade_btn)
+
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         cancel_btn = Gtk.Button(label="Cancel")
         cancel_btn.add_css_class("big-action")
@@ -219,11 +242,22 @@ class InstallerApp(Adw.Application):
         if 0 <= idx < len(self.disks):
             d = self.disks[idx]
             self.selected_disk = d
-            self.warning_label.set_text(
-                f"Everything on {d['path']} ({d['model']}, {d['size_label']}) — including Windows — will be permanently deleted."
-            )
+            has_existing = detect_existing_sleepytube(d["path"])
+            if self.upgrade_btn is not None:
+                self.upgrade_btn.set_visible(has_existing)
+                self.upgrade_btn.set_sensitive(has_existing)
+            if has_existing:
+                self.warning_label.set_text(
+                    f"Existing SleepyTube OS detected on {d['path']}. Use Offline Upgrade above to update while keeping your Wi-Fi, YouTube login, Bluetooth pairings, timezone & AI agents — or Erase Disk below for a clean reinstall."
+                )
+            else:
+                self.warning_label.set_text(
+                    f"Everything on {d['path']} ({d['model']}, {d['size_label']}) — including Windows — will be permanently deleted."
+                )
         else:
             self.selected_disk = None
+            if self.upgrade_btn is not None:
+                self.upgrade_btn.set_visible(False)
             self.warning_label.set_text("Unplug or check your internal storage and reopen the installer.")
 
     def _build_progress_page(self):
@@ -285,6 +319,26 @@ class InstallerApp(Adw.Application):
         box.append(reboot_btn)
         return box
 
+    def _on_upgrade_clicked(self, _btn):
+        if not self.selected_disk:
+            return
+        d = self.selected_disk
+        dlg = Adw.MessageDialog(
+            transient_for=self.win,
+            heading=f"Upgrade SleepyTube OS on {d['path']}?",
+            body="Updates the OS offline from this USB while keeping your Wi-Fi, YouTube login, Bluetooth pairings, timezone, and AI agents.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("upgrade", "Upgrade Offline")
+        dlg.set_response_appearance("upgrade", Adw.ResponseAppearance.SUGGESTED)
+
+        def _on_resp(_d, resp):
+            if resp == "upgrade":
+                self._start_install(d["path"], preserve_data=False, upgrade=True)
+
+        dlg.connect("response", _on_resp)
+        dlg.present()
+
     def _on_install_clicked(self, _btn):
         if not self.selected_disk:
             return
@@ -331,10 +385,12 @@ class InstallerApp(Adw.Application):
             self.status_label.set_text(f"Installation failed (exit code {rc}). Check log below.")
         return False
 
-    def _start_install(self, disk_path: str, preserve_data: bool):
+    def _start_install(self, disk_path: str, preserve_data: bool, upgrade: bool = False):
         self.stack.set_visible_child_name("progress")
         cmd = ["sudo", "/usr/local/sbin/sleepytube-install-backend", disk_path]
-        if preserve_data:
+        if upgrade:
+            cmd.append("--upgrade")
+        elif preserve_data:
             cmd.append("--preserve-data")
 
         def _worker():

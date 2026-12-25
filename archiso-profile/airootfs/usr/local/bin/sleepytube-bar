@@ -34,6 +34,7 @@ from gi.repository import Adw, Gdk, GLib, Gtk, Gtk4LayerShell, Pango  # noqa: E4
 
 IS_LIVE = Path("/run/archiso").exists()
 UPDATE_STATUS_FILE = Path("/var/lib/sleepytube/update-status.json")
+CLOCK_CONF_FILE = Path.home() / ".config/sleepytube-clock.conf"
 
 
 def _wl_str(text: str) -> bytes:
@@ -345,27 +346,38 @@ def read_status():
     """Return (wifi_connected, wifi_label, battery_text, clock_text, update_state)."""
     wifi_ok = False
     wifi_text = "No Wi-Fi"
+    eth_fallback = ""
     try:
         out = subprocess.check_output(
-            ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"],
+            ["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev", "status"],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2,
         )
         for line in out.splitlines():
-            parts = line.split(":")
-            if len(parts) >= 3 and parts[0] == "yes":
+            parts = line.replace(r"\:", "\x00").split(":")
+            if len(parts) < 3:
+                continue
+            dev_type = parts[0].replace("\x00", ":").strip().lower()
+            state = parts[1].replace("\x00", ":").strip().lower()
+            conn = parts[2].replace("\x00", ":").strip()
+            if dev_type == "wifi" and (state == "connected" or state.startswith("connected")):
                 wifi_ok = True
-                wifi_text = parts[1] if parts[1] else "Wi-Fi"
+                wifi_text = conn if conn else "Wi-Fi"
                 break
+            if dev_type == "ethernet" and (state == "connected" or state.startswith("connected")):
+                eth_fallback = conn if conn else "Online"
+        if not wifi_ok and eth_fallback:
+            wifi_ok = True
+            wifi_text = eth_fallback
         if not wifi_ok:
             gen = subprocess.check_output(
                 ["nmcli", "-t", "-f", "STATE", "general"],
                 text=True,
                 stderr=subprocess.DEVNULL,
                 timeout=2,
-            ).strip()
-            if gen == "connected":
+            ).strip().lower()
+            if gen.startswith("connected"):
                 wifi_ok = True
                 wifi_text = "Online"
     except (subprocess.SubprocessError, FileNotFoundError):
@@ -387,7 +399,18 @@ def read_status():
                 except OSError:
                     pass
 
-    clock_text = datetime.datetime.now().strftime("%H:%M")
+    time.tzset()
+    now = datetime.datetime.now()
+    use_12h = False
+    if CLOCK_CONF_FILE.exists():
+        try:
+            for line in CLOCK_CONF_FILE.read_text(errors="replace").splitlines():
+                if line.strip().upper() == "FORMAT=12H":
+                    use_12h = True
+                    break
+        except OSError:
+            pass
+    clock_text = now.strftime("%I:%M %p").lstrip("0") if use_12h else now.strftime("%H:%M")
 
     update_state = ""
     if not IS_LIVE and UPDATE_STATUS_FILE.exists():

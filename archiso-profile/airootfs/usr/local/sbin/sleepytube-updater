@@ -38,6 +38,7 @@ SAFE_SYNC_PATHS = [
     "etc/NetworkManager/conf.d",
     "etc/polkit-1/rules.d",
     "etc/sudoers.d/sleepytube",
+    "etc/pacman.conf",
     "etc/sysctl.d",
     "etc/systemd/journald.conf.d",
     "etc/systemd/logind.conf.d",
@@ -57,6 +58,7 @@ PYTHON_SCRIPTS = [
     "usr/local/bin/sleepytube-settings",
     "usr/local/bin/sleepytube-installer",
     "usr/local/sbin/sleepytube-updater",
+    "usr/local/sbin/sleepytube-timesync",
 ]
 
 SHELL_SCRIPTS = [
@@ -176,6 +178,39 @@ def fetch_latest_release(repo: str, channel: str):
     return candidates[0]
 
 
+def ensure_clock_synced() -> None:
+    """Sync clock (NTP with plain-HTTP Date fallback) before TLS/GPG operations."""
+    ts = Path("/usr/local/sbin/sleepytube-timesync")
+    if not ts.exists():
+        return
+    try:
+        res = subprocess.run(
+            [str(ts), "sync"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+        out = (res.stdout or res.stderr or "").strip()
+        if out:
+            print(f"==> {out}", flush=True)
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+
+def clear_stale_pacman_lock() -> None:
+    lock = Path("/var/lib/pacman/db.lck")
+    if not lock.exists():
+        return
+    running = subprocess.run(["pgrep", "-x", "pacman"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if running.returncode != 0:
+        try:
+            lock.unlink()
+            print("==> Cleared stale /var/lib/pacman/db.lck", flush=True)
+        except OSError:
+            pass
+
+
 def check_pacman_updates():
     """Safely check Arch package updates using a temporary sync DB copy."""
     temp_dir = Path(tempfile.mkdtemp(prefix="sleepytube-checkdb."))
@@ -192,7 +227,7 @@ def check_pacman_updates():
             sync_dst.mkdir()
 
         subprocess.run(
-            ["pacman", "--dbpath", str(temp_dir), "-Sy", "--noconfirm"],
+            ["pacman", "--dbpath", str(temp_dir), "-Sy", "--noconfirm", "--noprogressbar"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=90,
@@ -242,6 +277,7 @@ def cmd_check() -> int:
     notes = ""
     errors = []
     os_avail = False
+    ensure_clock_synced()
     try:
         tag, notes = fetch_latest_release(cfg["REPO"], cfg["CHANNEL"])
         if tag:
@@ -367,6 +403,7 @@ def sync_safe_paths(airootfs: Path) -> None:
         os.chmod("/etc/polkit-1/rules.d", 0o750)
     for owned in (
         Path("/home/sleepy/.config/labwc"),
+        Path("/home/sleepy/.config/foot"),
         Path("/home/sleepy/.bashrc"),
         Path("/home/sleepy/AGENTS.md"),
         Path("/home/sleepy/CLAUDE.md"),
@@ -406,12 +443,12 @@ def apply_ota_release(repo: str, tag: str) -> None:
     with tempfile.TemporaryDirectory(prefix="sleepytube-ota.") as tmp:
         tmp_path = Path(tmp)
         tarball = tmp_path / "release.tar.gz"
-        emit_progress(70, f"Downloading SleepyTube OS {tag}...")
+        emit_progress(35, f"Downloading SleepyTube OS {tag}...")
         req = urllib.request.Request(url, headers={"User-Agent": "SleepyTube-Updater/1.0"})
         with urllib.request.urlopen(req, timeout=60) as resp, tarball.open("wb") as out:
             shutil.copyfileobj(resp, out)
 
-        emit_progress(78, "Extracting and validating update files...")
+        emit_progress(42, "Extracting and validating update files...")
         extract_dir = tmp_path / "src"
         extract_dir.mkdir()
         with tarfile.open(tarball, "r:gz") as tf:
@@ -430,7 +467,7 @@ def apply_ota_release(repo: str, tag: str) -> None:
         airootfs = airootfs_matches[0]
 
         validate_airootfs(airootfs)
-        emit_progress(83, "Syncing any newly added OS packages...")
+        emit_progress(48, "Syncing any newly added OS packages...")
         pkg_file = airootfs.parent / "packages.x86_64"
         if pkg_file.exists():
             pkgs = [
@@ -439,7 +476,7 @@ def apply_ota_release(repo: str, tag: str) -> None:
                 if ln.strip() and not ln.strip().startswith("#")
             ]
             if pkgs:
-                stream_cmd(["pacman", "-S", "--needed", "--noconfirm", *pkgs])
+                stream_cmd(["pacman", "-S", "--needed", "--noconfirm", "--noprogressbar", *pkgs])
                 cache_dir = Path("/var/cache/pacman/pkg")
                 if cache_dir.exists():
                     for pf in cache_dir.glob("*.pkg.tar.*"):
@@ -447,7 +484,7 @@ def apply_ota_release(repo: str, tag: str) -> None:
                             pf.unlink()
                         except OSError:
                             pass
-        emit_progress(88, f"Applying SleepyTube OS {tag} files...")
+        emit_progress(54, f"Applying SleepyTube OS {tag} files...")
         sync_safe_paths(airootfs)
         VERSION_FILE.write_text(f"{tag}\n")
         subprocess.run(["systemctl", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -471,10 +508,14 @@ def cmd_apply(force: bool = False) -> int:
         )
         return 1
 
-    emit_progress(5, "Checking package keyring...")
+    emit_progress(3, "Syncing system clock...")
+    ensure_clock_synced()
+    clear_stale_pacman_lock()
+
+    emit_progress(10, "Checking package keyring...")
     keyring = Path("/etc/pacman.d/gnupg/pubring.gpg")
     if not keyring.exists():
-        emit_progress(10, "Initializing Arch package keyring...")
+        emit_progress(12, "Initializing Arch package keyring...")
         if stream_cmd(["pacman-key", "--init"]) != 0:
             print("ERROR: pacman-key --init failed.", file=sys.stderr, flush=True)
             return 1
@@ -482,30 +523,15 @@ def cmd_apply(force: bool = False) -> int:
             print("ERROR: pacman-key --populate archlinux failed.", file=sys.stderr, flush=True)
             return 1
 
-    emit_progress(15, "Refreshing Arch package keyring...")
-    rc = stream_cmd(["pacman", "-Sy", "--needed", "--noconfirm", "archlinux-keyring"])
+    emit_progress(15, "Syncing package databases & keyring...")
+    rc = stream_cmd(["pacman", "-Sy", "--needed", "--noconfirm", "--noprogressbar", "archlinux-keyring"])
     if rc != 0:
         print("ERROR: Failed to refresh archlinux-keyring.", file=sys.stderr, flush=True)
         return rc
 
-    emit_progress(30, "Installing Arch system & browser updates...")
-    rc = stream_cmd(["pacman", "-Su", "--noconfirm"])
-    if rc != 0:
-        print("ERROR: pacman -Su failed.", file=sys.stderr, flush=True)
-        return rc
-
-    emit_progress(60, "Cleaning package cache to save eMMC space...")
-    cache_dir = Path("/var/cache/pacman/pkg")
-    if cache_dir.exists():
-        for pkg_file in cache_dir.glob("*.pkg.tar.*"):
-            try:
-                pkg_file.unlink()
-            except OSError:
-                pass
-
     cfg = read_config()
     cur_ver = read_current_version()
-    emit_progress(65, f"Checking GitHub ({cfg['CHANNEL']} channel) for SleepyTube OS updates...")
+    emit_progress(25, f"Checking GitHub ({cfg['CHANNEL']} channel) for SleepyTube OS updates...")
     try:
         latest_tag, notes = fetch_latest_release(cfg["REPO"], cfg["CHANNEL"])
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
@@ -520,9 +546,24 @@ def cmd_apply(force: bool = False) -> int:
             print(f"ERROR: OTA update failed: {exc}", file=sys.stderr, flush=True)
             return 1
     else:
-        emit_progress(92, f"SleepyTube OS files already up to date ({cur_ver}).")
+        emit_progress(55, f"SleepyTube OS files already up to date ({cur_ver}).")
 
-    emit_progress(94, "Updating installed AI agent CLIs (if any)...")
+    emit_progress(60, "Installing Arch system & browser updates...")
+    rc = stream_cmd(["pacman", "-Su", "--noconfirm", "--noprogressbar"])
+    if rc != 0:
+        print("ERROR: pacman -Su failed.", file=sys.stderr, flush=True)
+        return rc
+
+    emit_progress(88, "Cleaning package cache to save eMMC space...")
+    cache_dir = Path("/var/cache/pacman/pkg")
+    if cache_dir.exists():
+        for pkg_file in cache_dir.glob("*.pkg.tar.*"):
+            try:
+                pkg_file.unlink()
+            except OSError:
+                pass
+
+    emit_progress(92, "Updating installed AI agent CLIs (if any)...")
     if Path("/usr/local/bin/sleepytube-agents").exists():
         stream_cmd(["sudo", "-u", "sleepy", "/usr/local/bin/sleepytube-agents", "update-installed"])
 
