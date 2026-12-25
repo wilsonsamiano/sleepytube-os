@@ -19,6 +19,7 @@ polkit
 kbd
 util-linux
 networkmanager
+iptables
 iw
 bluez
 bluez-utils
