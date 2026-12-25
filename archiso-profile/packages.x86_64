@@ -64,6 +64,7 @@ tailscale
 tmux
 grim
 wtype
+wl-clipboard
 ydotool
 python-pillow
 jq

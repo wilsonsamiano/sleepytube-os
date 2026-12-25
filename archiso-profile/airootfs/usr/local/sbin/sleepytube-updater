@@ -28,6 +28,7 @@ SAFE_SYNC_PATHS = [
     "usr/share/icons/hicolor/scalable/apps",
     "usr/share/licenses/keyboardpop",
     "home/sleepy/.config/labwc",
+    "home/sleepy/.config/foot",
     "home/sleepy/.bashrc",
     "home/sleepy/AGENTS.md",
     "home/sleepy/CLAUDE.md",

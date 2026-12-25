@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""SleepyTube OS top touch control bar (GTK4 + Libadwaita + gtk4-layer-shell)."""
+"""SleepyTube OS top touch control bar (GTK4 + Libadwaita + gtk4-layer-shell).
+
+Includes live Wayland window switcher tabs (via wlr-foreign-toplevel-management-v1)
+and one-tap Copy / Paste controls tailored for touch use.
+"""
 
 import ctypes
 import datetime
 import json
 import os
+import socket
+import struct
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 # gtk4-layer-shell must be loaded BEFORE importing GTK4 via GI
@@ -22,10 +30,296 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gtk4LayerShell", "1.0")
-from gi.repository import Adw, Gdk, GLib, Gtk, Gtk4LayerShell  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk, Gtk4LayerShell, Pango  # noqa: E402
 
 IS_LIVE = Path("/run/archiso").exists()
 UPDATE_STATUS_FILE = Path("/var/lib/sleepytube/update-status.json")
+
+
+def _wl_str(text: str) -> bytes:
+    raw = text.encode("utf-8") + b"\x00"
+    pad = (4 - (len(raw) % 4)) % 4
+    return struct.pack("<I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _read_wl_str(data: bytes, off: int) -> tuple[str, int]:
+    if off + 4 > len(data):
+        return "", len(data)
+    slen = struct.unpack_from("<I", data, off)[0]
+    off += 4
+    if slen == 0:
+        return "", off
+    end = off + slen
+    text = data[off : max(off, end - 1)].decode("utf-8", errors="replace")
+    pad = (4 - (slen % 4)) % 4
+    return text, end + pad
+
+
+def _wl_msg(obj_id: int, opcode: int, payload: bytes = b"") -> bytes:
+    size = 8 + len(payload)
+    return struct.pack("<II", obj_id, (size << 16) | opcode) + payload
+
+
+class WlrToplevelTracker:
+    """Minimal pure-Python Wayland client for wlr-foreign-toplevel-management-v1."""
+
+    DISPLAY_ID = 1
+    REGISTRY_ID = 2
+    SYNC_ID = 3
+    SEAT_ID = 4
+    MANAGER_ID = 5
+
+    STATE_MAXIMIZED = 0
+    STATE_MINIMIZED = 1
+    STATE_ACTIVATED = 2
+    STATE_FULLSCREEN = 3
+
+    def __init__(self, on_change=None):
+        self.on_change = on_change
+        self.sock = None
+        self._buf = b""
+        self._watch_id = None
+        self._order = 0
+        self.seat_bound = False
+        self.manager_bound = False
+        self.windows: dict[int, dict] = {}
+        self.closed = False
+
+    def connect(self) -> bool:
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        display = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+        sock_path = os.path.join(runtime, display) if not os.path.isabs(display) else display
+        if not os.path.exists(sock_path):
+            return False
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock_path)
+            s.setblocking(False)
+            self.sock = s
+            # wl_display.get_registry(2) + wl_display.sync(3)
+            self._send(self.DISPLAY_ID, 1, struct.pack("<I", self.REGISTRY_ID))
+            self._send(self.DISPLAY_ID, 0, struct.pack("<I", self.SYNC_ID))
+            return True
+        except OSError as exc:
+            sys.stderr.write(f"sleepytube-bar: Wayland tracker connect failed: {exc}\n")
+            self.close()
+            return False
+
+    def attach_glib(self):
+        if self.sock is None:
+            return
+        self._watch_id = GLib.io_add_watch(
+            self.sock.fileno(),
+            GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+            self._on_io,
+        )
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self._watch_id is not None:
+            try:
+                GLib.source_remove(self._watch_id)
+            except Exception:
+                pass
+            self._watch_id = None
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _send(self, obj_id: int, opcode: int, payload: bytes = b""):
+        if self.sock is None or self.closed:
+            return
+        try:
+            self.sock.sendall(_wl_msg(obj_id, opcode, payload))
+        except OSError:
+            self.close()
+
+    def _on_io(self, _fd, condition):
+        if condition & (GLib.IO_HUP | GLib.IO_ERR):
+            self.close()
+            return False
+        return self.pump()
+
+    def pump(self) -> bool:
+        if self.sock is None or self.closed:
+            return False
+        try:
+            while True:
+                chunk = self.sock.recv(16384)
+                if not chunk:
+                    self.close()
+                    return False
+                self._buf += chunk
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.close()
+            return False
+
+        changed = False
+        while len(self._buf) >= 8:
+            obj_id, size_op = struct.unpack_from("<II", self._buf, 0)
+            size = size_op >> 16
+            opcode = size_op & 0xFFFF
+            if size < 8 or len(self._buf) < size:
+                break
+            payload = self._buf[8:size]
+            self._buf = self._buf[size:]
+            if self._dispatch(obj_id, opcode, payload):
+                changed = True
+
+        if changed and self.on_change is not None:
+            self.on_change()
+        return True
+
+    def roundtrip(self, timeout: float = 1.0):
+        """Synchronously pump events until initial globals/toplevels settle."""
+        if self.sock is None:
+            return
+        deadline = time.monotonic() + timeout
+        self.sock.setblocking(False)
+        while time.monotonic() < deadline and not self.closed:
+            self.pump()
+            if self.manager_bound and self.windows:
+                time.sleep(0.08)
+                self.pump()
+                return
+            time.sleep(0.03)
+
+    def _dispatch(self, obj_id: int, opcode: int, payload: bytes) -> bool:
+        if obj_id == self.DISPLAY_ID:
+            if opcode == 0 and len(payload) >= 12:
+                err_obj, code = struct.unpack_from("<II", payload, 0)
+                msg, _ = _read_wl_str(payload, 8)
+                sys.stderr.write(f"sleepytube-bar: wl_display error obj={err_obj} code={code}: {msg}\n")
+            return False
+
+        if obj_id == self.REGISTRY_ID and opcode == 0 and len(payload) >= 8:
+            name = struct.unpack_from("<I", payload, 0)[0]
+            iface, off = _read_wl_str(payload, 4)
+            ver = struct.unpack_from("<I", payload, off)[0] if off + 4 <= len(payload) else 1
+            if iface == "wl_seat" and not self.seat_bound:
+                self.seat_bound = True
+                self._send(
+                    self.REGISTRY_ID,
+                    0,
+                    struct.pack("<I", name) + _wl_str(iface) + struct.pack("<II", 1, self.SEAT_ID),
+                )
+            elif iface == "zwlr_foreign_toplevel_manager_v1" and not self.manager_bound:
+                self.manager_bound = True
+                bind_ver = min(ver, 3)
+                self._send(
+                    self.REGISTRY_ID,
+                    0,
+                    struct.pack("<I", name) + _wl_str(iface) + struct.pack("<II", bind_ver, self.MANAGER_ID),
+                )
+            return False
+
+        if obj_id == self.MANAGER_ID:
+            if opcode == 0 and len(payload) >= 4:
+                handle_id = struct.unpack_from("<I", payload, 0)[0]
+                self._order += 1
+                self.windows[handle_id] = {
+                    "id": handle_id,
+                    "order": self._order,
+                    "app_id": "",
+                    "title": "",
+                    "activated": False,
+                    "minimized": False,
+                    "maximized": False,
+                    "fullscreen": False,
+                }
+            return False
+
+        win = self.windows.get(obj_id)
+        if win is not None:
+            if opcode == 0:
+                title, _ = _read_wl_str(payload, 0)
+                win["title"] = title
+                return False
+            if opcode == 1:
+                app_id, _ = _read_wl_str(payload, 0)
+                win["app_id"] = app_id
+                return False
+            if opcode == 4 and len(payload) >= 4:
+                alen = struct.unpack_from("<I", payload, 0)[0]
+                states = set()
+                for i in range(4, min(len(payload), 4 + alen) - 3, 4):
+                    states.add(struct.unpack_from("<I", payload, i)[0])
+                win["maximized"] = self.STATE_MAXIMIZED in states
+                win["minimized"] = self.STATE_MINIMIZED in states
+                win["activated"] = self.STATE_ACTIVATED in states
+                win["fullscreen"] = self.STATE_FULLSCREEN in states
+                return False
+            if opcode == 5:
+                return True
+            if opcode == 6:
+                del self.windows[obj_id]
+                # zwlr_foreign_toplevel_handle_v1::destroy (opcode 7)
+                self._send(obj_id, 7)
+                return True
+
+        return False
+
+    def list_windows(self) -> list[dict]:
+        return sorted(self.windows.values(), key=lambda w: w["order"])
+
+    def active_window(self) -> dict | None:
+        for w in self.windows.values():
+            if w["activated"]:
+                return w
+        return None
+
+    def activate(self, handle_id: int):
+        win = self.windows.get(handle_id)
+        if win is None or not self.seat_bound:
+            return
+        if win.get("minimized"):
+            # zwlr_foreign_toplevel_handle_v1::unset_minimized (opcode 3)
+            self._send(handle_id, 3)
+        # zwlr_foreign_toplevel_handle_v1::activate(seat) (opcode 4)
+        self._send(handle_id, 4, struct.pack("<I", self.SEAT_ID))
+
+    def find_youtube_handle(self) -> int | None:
+        fallback = None
+        for w in self.list_windows():
+            aid = (w["app_id"] or "").lower()
+            title = (w["title"] or "").lower()
+            if aid in ("chromium", "google-chrome") or "chromium" in aid:
+                if "youtube" in title:
+                    return w["id"]
+                if fallback is None:
+                    fallback = w["id"]
+        return fallback
+
+
+def format_window_label(app_id: str, title: str) -> str:
+    aid = (app_id or "").lower()
+    t = (title or "").strip()
+    if t.startswith("sleepy@sleepytube:"):
+        t = t.split(":", 1)[1].strip()
+    if t.startswith("Google ") and len(t) > 16:
+        t = t[7:].strip()
+    short = t if t else (app_id or "Window")
+    if len(short) > 18:
+        short = short[:17] + "…"
+
+    if aid in ("chromium", "google-chrome") or "chromium" in aid:
+        if "youtube" in (title or "").lower():
+            return "📺 YouTube"
+        return f"🌐 {short}"
+    if aid == "foot":
+        return f">_ {short}" if t and t != "~" else ">_ Terminal"
+    if aid == "com.sleepytube.settings":
+        return "⚙ Settings"
+    if aid == "com.sleepytube.installer":
+        return "⬇ Installer"
+    return f"❐ {short}"
 
 
 def run_async(cmd):
@@ -48,7 +342,7 @@ def toggle_osk():
 
 
 def read_status():
-    """Return (wifi_connected, wifi_label, battery_text, clock_text)."""
+    """Return (wifi_connected, wifi_label, battery_text, clock_text, update_state)."""
     wifi_ok = False
     wifi_text = "No Wi-Fi"
     try:
@@ -116,6 +410,11 @@ class SleepyBarApp(Adw.Application):
         self.bat_label = None
         self.clock_label = None
         self.update_btn = None
+        self.copy_btn = None
+        self.paste_btn = None
+        self.win_box = None
+        self._tabs_dirty = False
+        self.toplevels = WlrToplevelTracker(on_change=self._schedule_tabs_rebuild)
 
     def _install_css(self):
         css = b"""
@@ -127,11 +426,11 @@ class SleepyBarApp(Adw.Application):
         button.bar-btn {
             background-color: rgba(255, 255, 255, 0.06);
             color: #d4d4d8;
-            border-radius: 10px;
+            border-radius: 9px;
             border: none;
             min-height: 34px;
-            min-width: 38px;
-            padding: 0 10px;
+            min-width: 34px;
+            padding: 0 8px;
             font-size: 13px;
             font-weight: 600;
         }
@@ -141,11 +440,36 @@ class SleepyBarApp(Adw.Application):
         button.bar-btn:active {
             background-color: rgba(255, 255, 255, 0.22);
         }
+        button.clip-btn {
+            background-color: rgba(255, 255, 255, 0.08);
+            font-size: 12px;
+            padding: 0 8px;
+            min-width: 44px;
+        }
+        button.win-tab {
+            background-color: rgba(255, 255, 255, 0.06);
+            color: #a1a1aa;
+            border-radius: 9px;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            min-height: 32px;
+            padding: 0 10px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        button.win-tab:hover {
+            background-color: rgba(255, 255, 255, 0.14);
+            color: #e4e4e7;
+        }
+        button.win-tab-active {
+            background-color: rgba(99, 102, 241, 0.34);
+            color: #eef2ff;
+            border: 1px solid rgba(129, 140, 248, 0.65);
+        }
         button.screen-off-btn {
             background-color: rgba(99, 102, 241, 0.28);
             color: #e0e7ff;
             border: 1px solid rgba(129, 140, 248, 0.4);
-            padding: 0 14px;
+            padding: 0 10px;
         }
         button.screen-off-btn:hover {
             background-color: rgba(99, 102, 241, 0.42);
@@ -154,7 +478,7 @@ class SleepyBarApp(Adw.Application):
             background-color: rgba(16, 185, 129, 0.26);
             color: #d1fae5;
             border: 1px solid rgba(52, 211, 153, 0.42);
-            padding: 0 12px;
+            padding: 0 10px;
         }
         button.install-btn:hover {
             background-color: rgba(16, 185, 129, 0.4);
@@ -163,7 +487,7 @@ class SleepyBarApp(Adw.Application):
             background-color: rgba(245, 158, 11, 0.28);
             color: #fef3c7;
             border: 1px solid rgba(251, 191, 36, 0.45);
-            padding: 0 12px;
+            padding: 0 10px;
         }
         button.update-btn:hover {
             background-color: rgba(245, 158, 11, 0.42);
@@ -172,19 +496,19 @@ class SleepyBarApp(Adw.Application):
             background-color: rgba(59, 130, 246, 0.30);
             color: #dbeafe;
             border: 1px solid rgba(96, 165, 250, 0.50);
-            padding: 0 12px;
+            padding: 0 10px;
         }
         label.status-pill {
             color: #a1a1aa;
             font-size: 12px;
             font-weight: 600;
-            padding: 0 6px;
+            padding: 0 4px;
         }
         label.status-clock {
             color: #e4e4e7;
-            font-size: 14px;
+            font-size: 13px;
             font-weight: 700;
-            padding: 0 6px;
+            padding: 0 4px;
         }
         label.status-warn {
             color: #fca5a5;
@@ -216,20 +540,22 @@ class SleepyBarApp(Adw.Application):
         Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.RIGHT, True)
         Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        root.set_margin_start(8)
-        root.set_margin_end(8)
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        root.set_margin_start(6)
+        root.set_margin_end(6)
         root.set_margin_top(5)
         root.set_margin_bottom(5)
 
         # Left primary controls
-        blackout_btn = Gtk.Button(label="🌙 Screen Off")
+        blackout_btn = Gtk.Button(label="🌙 Off")
+        blackout_btn.set_tooltip_text("Screen Off (audio keeps playing)")
         blackout_btn.add_css_class("bar-btn")
         blackout_btn.add_css_class("screen-off-btn")
         blackout_btn.connect("clicked", lambda _b: run_async(["/usr/local/bin/sleepytube-blackout"]))
         root.append(blackout_btn)
 
-        yt_btn = Gtk.Button(label="🏠 YouTube")
+        yt_btn = Gtk.Button(label="🏠")
+        yt_btn.set_tooltip_text("YouTube")
         yt_btn.add_css_class("bar-btn")
         yt_btn.connect("clicked", self._on_youtube_home)
         root.append(yt_btn)
@@ -239,6 +565,26 @@ class SleepyBarApp(Adw.Application):
         osk_btn.set_tooltip_text("Toggle On-Screen Keyboard")
         osk_btn.connect("clicked", lambda _b: toggle_osk())
         root.append(osk_btn)
+
+        # One-tap touch Copy / Paste for the active window
+        clip_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        copy_btn = Gtk.Button(label="Copy")
+        copy_btn.add_css_class("bar-btn")
+        copy_btn.add_css_class("clip-btn")
+        copy_btn.set_tooltip_text("Copy selection in active window")
+        copy_btn.connect("clicked", self._on_copy_clicked)
+        self.copy_btn = copy_btn
+
+        paste_btn = Gtk.Button(label="Paste")
+        paste_btn.add_css_class("bar-btn")
+        paste_btn.add_css_class("clip-btn")
+        paste_btn.set_tooltip_text("Paste clipboard into active window")
+        paste_btn.connect("clicked", self._on_paste_clicked)
+        self.paste_btn = paste_btn
+
+        clip_group.append(copy_btn)
+        clip_group.append(paste_btn)
+        root.append(clip_group)
 
         # Brightness controls
         bri_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
@@ -278,14 +624,23 @@ class SleepyBarApp(Adw.Application):
         vol_group.append(vol_up)
         root.append(vol_group)
 
-        # Expanding spacer
-        spacer = Gtk.Box()
-        spacer.set_hexpand(True)
-        root.append(spacer)
+        # Middle scrollable live window switcher tabs
+        win_scroll = Gtk.ScrolledWindow()
+        win_scroll.set_hexpand(True)
+        win_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        win_scroll.set_propagate_natural_height(True)
+        win_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        win_box.set_valign(Gtk.Align.CENTER)
+        win_box.set_margin_start(4)
+        win_box.set_margin_end(4)
+        self.win_box = win_box
+        win_scroll.set_child(win_box)
+        root.append(win_scroll)
 
         # Live USB installer button
         if IS_LIVE:
-            install_btn = Gtk.Button(label="⬇ Install to Surface Go")
+            install_btn = Gtk.Button(label="⬇ Install")
+            install_btn.set_tooltip_text("Install SleepyTube OS to Surface Go")
             install_btn.add_css_class("bar-btn")
             install_btn.add_css_class("install-btn")
             install_btn.connect("clicked", lambda _b: run_async(["/usr/local/bin/sleepytube-installer"]))
@@ -326,13 +681,109 @@ class SleepyBarApp(Adw.Application):
         win.set_child(root)
         win.present()
 
+        if self.toplevels.connect():
+            self.toplevels.attach_glib()
+
         self._refresh_status()
         GLib.timeout_add_seconds(5, self._refresh_status)
 
+    def _schedule_tabs_rebuild(self):
+        if self._tabs_dirty:
+            return
+        self._tabs_dirty = True
+        GLib.idle_add(self._rebuild_tabs)
+
+    def _rebuild_tabs(self):
+        self._tabs_dirty = False
+        if self.win_box is None:
+            return False
+        while (child := self.win_box.get_first_child()) is not None:
+            self.win_box.remove(child)
+        for w in self.toplevels.list_windows():
+            label_text = format_window_label(w["app_id"], w["title"])
+            lbl = Gtk.Label(label=label_text)
+            lbl.set_max_width_chars(16)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            btn = Gtk.Button()
+            btn.set_child(lbl)
+            btn.set_tooltip_text(w["title"] or w["app_id"] or "Window")
+            btn.add_css_class("win-tab")
+            if w["activated"]:
+                btn.add_css_class("win-tab-active")
+            handle_id = w["id"]
+            btn.connect("clicked", lambda _b, hid=handle_id: self.toplevels.activate(hid))
+            self.win_box.append(btn)
+        return False
+
+    def _flash_button(self, btn, original: str):
+        if btn is None:
+            return
+        btn.set_label("✓")
+        GLib.timeout_add(900, lambda: (btn.set_label(original), False)[1])
+
+    def _active_is_foot(self) -> bool:
+        active = self.toplevels.active_window()
+        return bool(active and (active.get("app_id") or "").lower() == "foot")
+
+    def _on_copy_clicked(self, _btn):
+        if self._active_is_foot():
+            run_async(["wtype", "-M", "ctrl", "-M", "shift", "-k", "c", "-m", "shift", "-m", "ctrl"])
+        else:
+            run_async(["wtype", "-M", "ctrl", "-k", "c", "-m", "ctrl"])
+        self._flash_button(self.copy_btn, "Copy")
+
+    def _on_paste_clicked(self, _btn):
+        is_foot = self._active_is_foot()
+
+        def _worker():
+            # Sync primary selection into clipboard if clipboard is empty
+            try:
+                cur = subprocess.run(
+                    ["wl-paste", "--no-newline"],
+                    capture_output=True,
+                    timeout=1,
+                    check=False,
+                )
+                if cur.returncode != 0 or not cur.stdout:
+                    prim = subprocess.run(
+                        ["wl-paste", "--primary", "--no-newline"],
+                        capture_output=True,
+                        timeout=1,
+                        check=False,
+                    )
+                    if prim.returncode == 0 and prim.stdout:
+                        subprocess.run(
+                            ["wl-copy"],
+                            input=prim.stdout,
+                            timeout=1,
+                            check=False,
+                        )
+            except (subprocess.SubprocessError, FileNotFoundError):
+                pass
+            cmd = (
+                ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+                if is_foot
+                else ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+            )
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._flash_button(self.paste_btn, "Paste")
+
     def _on_youtube_home(self, _btn):
-        # Close settings overlay if open and ensure browser loop is running
-        run_async(["pkill", "-f", "sleepytube-settings"])
-        run_async(["/usr/local/bin/sleepytube-browser"])
+        hid = self.toplevels.find_youtube_handle()
+        if hid is not None:
+            self.toplevels.activate(hid)
+        else:
+            run_async(["/usr/local/bin/sleepytube-browser"])
 
     def _refresh_status(self):
         def _worker():
